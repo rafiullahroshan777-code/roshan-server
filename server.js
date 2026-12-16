@@ -1,4 +1,4 @@
-// Roshan Server v2.1 — Afghan Business Maker Pro + English for Afghan People AI chat
+// Roshan Server v2.2 — Afghan Business Maker Pro + English for Afghan People AI chat
 // (zero dependencies, Node 18+). Run: node server.js
 //
 // FREE AI (no money, no bank card) — set ONE of these in Render → Environment:
@@ -20,7 +20,8 @@ try { for (const line of fs.readFileSync(path.join(__dirname, '.env'), 'utf8').s
 const PORT = process.env.PORT || 8787;
 const SECRET = process.env.JWT_SECRET || 'CHANGE-ME-long-random-secret';
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
-const API_KEY = process.env.API_KEY || ''; // optional app key check
+const API_KEY = (process.env.API_KEY || '').trim(); // optional app key check
+const envKey = n => (process.env[n] || '').trim().replace(/^["']|["']$/g, '');
 const DB_FILE = path.join(__dirname, 'db.json');
 let db = { users: [], projects: {} };
 try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); } catch (e) {}
@@ -51,17 +52,17 @@ function postJson(host, pathName, headers, payload, timeoutMs) { return new Prom
 // 3) No-key free fallbacks: LLM7, Pollinations (rate-limited, may be busy).
 function aiProviders() {
   const list = [];
-  if (process.env.GEMINI_API_KEY) list.push('gemini');
-  if (process.env.GROQ_API_KEY) list.push('groq');
-  if (process.env.OPENROUTER_API_KEY) list.push('openrouter');
-  if (process.env.OPENAI_API_KEY) list.push('openai');
+  if (envKey('GEMINI_API_KEY')) list.push('gemini');
+  if (envKey('GROQ_API_KEY')) list.push('groq');
+  if (envKey('OPENROUTER_API_KEY')) list.push('openrouter');
+  if (envKey('OPENAI_API_KEY')) list.push('openai');
   list.push('llm7-free', 'pollinations-free');
   return list;
 }
-async function openAiStyle(host, pathName, key, model, messages, temperature) {
+async function openAiStyle(host, pathName, key, model, messages, temperature, timeoutMs) {
   const headers = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = 'Bearer ' + key;
-  const r = await postJson(host, pathName, headers, { model, messages, temperature });
+  const r = await postJson(host, pathName, headers, { model, messages, temperature, max_tokens: 1200 }, timeoutMs || 30000);
   if (r.code !== 200) throw new Error(host + ' HTTP ' + r.code);
   const j = JSON.parse(r.text);
   const text = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
@@ -77,7 +78,7 @@ async function geminiChat(messages, temperature) {
   if (system) payload.systemInstruction = { parts: [{ text: system }] };
   const r = await postJson('generativelanguage.googleapis.com',
     '/v1beta/models/' + model + ':generateContent',
-    { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY }, payload);
+    { 'Content-Type': 'application/json', 'x-goog-api-key': envKey('GEMINI_API_KEY') }, payload);
   if (r.code !== 200) throw new Error('gemini HTTP ' + r.code);
   const j = JSON.parse(r.text);
   const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts;
@@ -90,16 +91,24 @@ async function aiChat(messages, temperature) {
   for (const name of aiProviders()) {
     try {
       if (name === 'gemini') return { reply: await geminiChat(messages, temperature), provider: name };
-      if (name === 'groq') return { reply: await openAiStyle('api.groq.com', '/openai/v1/chat/completions',
-        process.env.GROQ_API_KEY, process.env.GROQ_MODEL || 'llama-3.3-70b-versatile', messages, temperature), provider: name };
+      if (name === 'groq') { // llama-3.3-70b-versatile was retired on Groq free tier (2026-08-16)
+        const models = [process.env.GROQ_MODEL || 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+        let lastErr;
+        for (const model of [...new Set(models)]) {
+          try { return { reply: await openAiStyle('api.groq.com', '/openai/v1/chat/completions',
+            envKey('GROQ_API_KEY'), model, messages, temperature, 25000), provider: name + ':' + model }; }
+          catch (e) { lastErr = e; if (/timeout/.test(e.message)) break; }
+        }
+        throw lastErr;
+      }
       if (name === 'openrouter') return { reply: await openAiStyle('openrouter.ai', '/api/v1/chat/completions',
-        process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free', messages, temperature), provider: name };
+        envKey('OPENROUTER_API_KEY'), process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free', messages, temperature), provider: name };
       if (name === 'openai') return { reply: await openAiStyle('api.openai.com', '/v1/chat/completions',
-        process.env.OPENAI_API_KEY, process.env.OPENAI_MODEL || 'gpt-4o-mini', messages, temperature), provider: name };
+        envKey('OPENAI_API_KEY'), process.env.OPENAI_MODEL || 'gpt-4o-mini', messages, temperature), provider: name };
       if (name === 'llm7-free') return { reply: await openAiStyle('api.llm7.io', '/v1/chat/completions',
-        'unused', process.env.LLM7_MODEL || 'default', messages, temperature), provider: name };
+        '', process.env.LLM7_MODEL || 'gpt-oss:20b', messages, temperature, 15000), provider: name };
       if (name === 'pollinations-free') return { reply: await openAiStyle('text.pollinations.ai', '/openai',
-        '', process.env.POLLINATIONS_MODEL || 'gpt-oss', messages, temperature), provider: name };
+        '', process.env.POLLINATIONS_MODEL || 'gpt-oss', messages, temperature, 15000), provider: name };
     } catch (e) { errors.push(name + ': ' + e.message); }
   }
   const err = new Error('all AI providers failed (' + errors.join('; ') + ')');
@@ -113,9 +122,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.1',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.2',
       ai: true, aiProviders: aiProviders(),
-      aiKey: !!(process.env.GEMINI_API_KEY || process.env.GROQ_API_KEY || process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY),
+      aiKey: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       payments: !!process.env.STRIPE_SECRET_KEY });
     if (p === '/auth/register' || p === '/auth/login') {
       const b = await body(req); const email = String(b.email || '').toLowerCase().trim();
@@ -158,7 +167,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const out = await aiChat(clean, 0.7);
         return send(res, 200, { reply: out.reply, provider: out.provider });
-      } catch (e) { return send(res, 502, { error: AI_BUSY }); }
+      } catch (e) { console.error('ai/chat failed:', e.message); return send(res, 502, { error: AI_BUSY, details: e.providers || [] }); }
     }
     const user = auth(req);
     if (p === '/projects' && req.method === 'GET') {
