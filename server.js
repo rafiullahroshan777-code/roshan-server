@@ -173,7 +173,8 @@ function getBinary(host, pathName, headers, timeoutMs, redirects) {
     req.on('error', reject); req.end();
   });
 }
-async function pollinationsImage(prompt) {
+async function pollinationsImage(prompt, size) {
+  const dim = imageSize931(size);
   // Free tier = 1 image / 45s per network. If busy, wait the stated
   // retry time on the server and try again (app waits up to ~165s),
   // so the user usually still gets the image instead of an error.
@@ -181,7 +182,7 @@ async function pollinationsImage(prompt) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const seed = Math.floor(Math.random() * 1e9);
     const pathName = '/prompt/' + encodeURIComponent(prompt) +
-      '?width=1024&height=1024&seed=' + seed + '&model=flux&enhance=true&nologo=true&safe=true&private=true';
+      '?width=' + dim.w + '&height=' + dim.h + '&seed=' + seed + '&model=flux&enhance=true&nologo=true&safe=true&private=true';
     const r = await getBinary('image.pollinations.ai', pathName, {}, 90000);
     if (r.code === 402 || r.code === 429) {
       let retry = 45;
@@ -201,7 +202,8 @@ async function pollinationsImage(prompt) {
   }
   const e = new Error('pollinations free limit'); e.busy = true; e.retryAfter = 45; throw e;
 }
-async function geminiImage(prompt) {
+async function geminiImage(prompt, size) {
+  prompt = prompt + ' Aspect ratio: ' + imageSize931(size).ratio + '.';
   const model = process.env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image';
   const r = await postJson('generativelanguage.googleapis.com',
     '/v1beta/models/' + model + ':generateContent',
@@ -216,10 +218,10 @@ async function geminiImage(prompt) {
   return { image: 'data:' + (inline.mimeType || inline.mime_type || 'image/png') + ';base64,' + inline.data,
     provider: 'gemini-image' };
 }
-async function openaiImage(prompt) {
+async function openaiImage(prompt, size) {
   const r = await postJson('api.openai.com', '/v1/images/generations',
     { 'Content-Type': 'application/json', Authorization: 'Bearer ' + envKey('OPENAI_API_KEY') },
-    { model: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1', prompt, size: '1024x1024' }, 120000);
+    { model: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1', prompt, size: imageSize931(size).openai }, 120000);
   if (r.code !== 200) throw new Error('openai image HTTP ' + r.code);
   const j = JSON.parse(r.text);
   const b64img = j.data && j.data[0] && j.data[0].b64_json;
@@ -262,7 +264,8 @@ async function editInstructionEnglish(prompt) {
   }
   return 'Edit this exact photo: ' + en + '. Keep the same person, same face, same identity, same pose, same body, same clothes and same composition unless the instruction says to change them. Change ONLY what the instruction asks. Photorealistic, sharp focus, professional quality.';
 }
-async function pollinationsEdit(prompt, editImage, req) {
+async function pollinationsEdit(prompt, editImage, req, size) {
+  const dim = imageSize931(size);
   const url = hostTmpImage(editImage, req);
   if (!url) throw new Error('cannot host photo');
   const errors = [];
@@ -272,7 +275,7 @@ async function pollinationsEdit(prompt, editImage, req) {
       const seed = Math.floor(Math.random() * 1e9);
       const pathName = '/prompt/' + encodeURIComponent(prompt) + '?model=' + model +
         '&image=' + encodeURIComponent(url) +
-        '&width=1024&height=1024&seed=' + seed + '&enhance=false&nologo=true&safe=true&private=true';
+        '&width=' + dim.w + '&height=' + dim.h + '&seed=' + seed + '&enhance=false&nologo=true&safe=true&private=true';
       try {
         const r = await getBinary('image.pollinations.ai', pathName, {}, 120000);
         if (r.code === 402 || r.code === 429) {
@@ -288,7 +291,8 @@ async function pollinationsEdit(prompt, editImage, req) {
   }
   throw new Error('pollinations edit failed (' + errors.join('; ') + ')');
 }
-async function geminiEdit(prompt, editImage) {
+async function geminiEdit(prompt, editImage, size) {
+  prompt = prompt + ' Aspect ratio: ' + imageSize931(size).ratio + '.';
   const m = String(editImage).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
   if (!m) throw new Error('bad photo');
   const model = process.env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image';
@@ -319,7 +323,7 @@ function postMultipart(host, pathName, headers, fields, fileField, fileName, fil
     req.on('error', reject); req.end(data);
   });
 }
-async function pollinationsKeyEdit(prompt, editImage) {
+async function pollinationsKeyEdit(prompt, editImage, size) {
   const m = String(editImage).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
   if (!m) throw new Error('bad photo');
   const key = envKey('POLLINATIONS_API_KEY');
@@ -327,7 +331,7 @@ async function pollinationsKeyEdit(prompt, editImage) {
   for (const model of ['kontext', 'klein']) {
     const r = await postMultipart('gen.pollinations.ai', '/v1/images/edits',
       { Authorization: 'Bearer ' + key },
-      { model, prompt, n: '1', size: '1024x1024', response_format: 'b64_json' },
+      { model, prompt, n: '1', size: imageSize931(size).openai, response_format: 'b64_json' },
       'image[]', 'photo.jpg', m[1], Buffer.from(m[2], 'base64'), 150000);
     if (r.code === 200) {
       try { const j = JSON.parse(r.text); const b = j.data && j.data[0] && (j.data[0].b64_json || j.data[0].b64);
@@ -337,16 +341,17 @@ async function pollinationsKeyEdit(prompt, editImage) {
   }
   throw new Error('pollinations key edit failed (' + errors.join('; ') + ')');
 }
-async function makeImage(prompt, editImage, req) {
+async function makeImage(prompt, editImage, req, size) {
+  const dim = imageSize931(size);
   // Pashto/Dari prompt -> English image prompt via free chat AI (best effort)
   let english = prompt;
   if (editImage) {
     const instruction = await editInstructionEnglish(prompt);
     const editErrors = [];
     const tries = [];
-    if (envKey('GEMINI_API_KEY')) tries.push(() => geminiEdit(instruction, editImage));
-    if (envKey('POLLINATIONS_API_KEY')) tries.push(() => pollinationsKeyEdit(instruction, editImage));
-    tries.push(() => pollinationsEdit(instruction, editImage, req));
+    if (envKey('GEMINI_API_KEY')) tries.push(() => geminiEdit(instruction, editImage, size));
+    if (envKey('POLLINATIONS_API_KEY')) tries.push(() => pollinationsKeyEdit(instruction, editImage, size));
+    tries.push(() => pollinationsEdit(instruction, editImage, req, size));
     for (const fn of tries) {
       try { const out = await fn(); return { ...out, prompt: instruction }; }
       catch (e) { editErrors.push(e.message); if (e.busy) { /* still try recreate below */ } }
@@ -362,22 +367,23 @@ async function makeImage(prompt, editImage, req) {
       const tx = String(out.reply || '').trim();
       if (tx && tx.length > 10 && tx.length < 1200) english = tx;
     } catch (e) { /* fall through */ }
-  } else if (/[\u0600-\u06FF]/.test(prompt)) {
+  } else {
     try {
       const out = await aiChat([
-        { role: 'system', content: 'You turn a user request into ONE detailed English prompt for an AI image generator. Reply ONLY with the English image prompt, no quotes, no explanation. Keep the user meaning exactly; add rich detail, sharp focus, professional composition, beautiful colours, cinematic lighting, ultra detailed, high quality like a professional illustration/photo as fits the request.' },
+        { role: 'system', content: 'You turn a user request in ANY language into ONE detailed English prompt for a top AI image generator, ChatGPT-quality as free allows. Reply ONLY with the English image prompt, no quotes, no explanation. Keep the user meaning, subject, style, colours, place and mood exactly; never change who/what it is. Add subject detail, setting, foreground/background, lighting, camera or art style as fits, correct anatomy and hands, natural proportions, sharp focus, rich detail, professional composition, beautiful colours. Aspect ratio ' + dim.ratio + '. No watermark. No text, letters or logo unless the user asked for text/logo/poster.' },
         { role: 'user', content: prompt }], 0.4, false);
       const t = String(out.reply || '').trim().replace(/^["']|["']$/g, '');
       if (t && t.length > 3 && t.length < 900) english = t;
     } catch (e) { /* fall back to original prompt */ }
   }
+  english = String(english || prompt).trim() + ', masterpiece, ultra-detailed, sharp focus, correct anatomy and hands, natural proportions, professional composition, rich beautiful colours, high quality, no watermark' + (/logo|poster|text|writing|لوګو|پوسټر|متن|نوشته/i.test(prompt) ? '' : ', no text');
   const errors = []; let busyErr = null;
   for (const name of imageProviders()) {
     try {
-      const out = name === 'pollinations-free' ? await pollinationsImage(english)
-        : name === 'gemini-image' ? await geminiImage(english)
-        : await openaiImage(english);
-      return { ...out, prompt: english, edited: !!out.edited };
+      const out = name === 'pollinations-free' ? await pollinationsImage(english, size)
+        : name === 'gemini-image' ? await geminiImage(english, size)
+        : await openaiImage(english, size);
+      return { ...out, prompt: english, edited: !!out.edited, size: dim.name, width: dim.w, height: dim.h };
     } catch (e) { errors.push(name + ': ' + e.message); if (e.busy) busyErr = e; }
   }
   const err = new Error('all image providers failed (' + errors.join('; ') + ')');
@@ -485,13 +491,69 @@ function cleanMathReply(text) {
     .replace(/([0-9A-Za-z\)\u00B2\u00B3])=([0-9A-Za-z\(\-])/g, '$1 = $2')
     .replace(/\n{3,}/g, '\n\n');
 }
+
+// ---- v3.3 math layout: one step per line, left-aligned in app ------------
+function normalizeMath933(text) {
+  let t = String(text || '')
+    .replace(/!?\[[^\]]*\]\(data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+\)/gi, '')
+    .replace(/data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+/gi, '')
+    .replace(/\b[A-Za-z0-9+/]{120,}={0,2}\b/g, '');
+  const out = [];
+  for (let line of t.split('\n')) {
+    line = line.trim();
+    if (!line) { out.push(''); continue; }
+    // "Pashto explanation: x = ..." -> two lines
+    const ci = Math.max(line.lastIndexOf(':'), line.lastIndexOf('：'));
+    if (ci > 0 && /[\u0600-\u06FF]/.test(line.slice(0, ci))) {
+      const suf = line.slice(ci + 1).trim();
+      if (/^[A-Za-z0-9\s√²³≈≥≤±×÷()+\-*/=<>.,π%]+$/.test(suf) && /[=√]/.test(suf) &&
+          !/^(ځواب|جواب|پایله|نتیجه)$/.test(line.slice(0, ci).trim().replace(/^✅\s*/, ''))) {
+        out.push(line.slice(0, ci).trim());
+        out.push(suf.replace(/\s*([=≈≥≤≠<>])\s*/g, ' $1 ').trim());
+        continue;
+      }
+    }
+    if (/^[A-Za-z0-9\s√²³≈≥≤±×÷()+\-*/=<>.,π%]+$/.test(line) && /[=√]/.test(line))
+      line = line.replace(/\s*([=≈≥≤≠<>])\s*/g, ' $1 ').replace(/\s+/g, ' ').trim();
+    out.push(line);
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
 // ---- end clean math ------------------------------------------------------
 
-// v2.9: AI knows the whole app + who made it; clean Pashto format
+
+// v3.1: every-language detection + image sizes
+function detectLanguage931(text) {
+  const t = String(text || '');
+  const count = re => (t.match(re) || []).length;
+  const scores = {
+    ps: count(/[ټډړږښځڅېۍ]/g) * 4 + count(/(^|\s)(زه|ته|دی|ده|دي|او|په|له|څه|کوم|چې|کې|نه|هو|ښه|مننه|سلام|جوړ|کړه|راکړه|ووایه|پښتو)(?=\s|$|[؟?.!,])/g) * 2,
+    fa: count(/(^|\s)(من|تو|است|هست|می|نمی|چه|چرا|چگونه|برای|این|آن|سلام|تشکر|دری|فارسی|بساز|بگو)(?=\s|$|[؟?.!,])/g) * 2 + count(/می‌|نمی‌/g) * 3,
+    ur: count(/[ٹڈڑےھ]/g) * 4 + count(/(^|\s)(میں|آپ|ہے|ہیں|کیا|کیوں|کیسے|اور|اردو|شکریہ|بناؤ|بتاؤ)(?=\s|$|[؟?.!,])/g) * 2,
+    ar: count(/(^|\s)(أنا|أنت|هو|هي|في|من|إلى|ما|لماذا|كيف|العربية|شكرا|اصنع|قل)(?=\s|$|[؟?.!,])/g) * 2 + count(/[ةؤئ]/g),
+    en: count(/[A-Za-z]/g) / 8 + count(/\b(the|is|are|what|why|how|please|make|tell|english|hello|thanks)\b/gi) * 2,
+    hi: count(/[\u0900-\u097F]/g), zh: count(/[\u4E00-\u9FFF]/g),
+    ru: count(/[\u0400-\u04FF]/g), tr: count(/[çşğİı]/g) * 2 + count(/\b(merhaba|nasıl|teşekkür|yap)\b/gi) * 2
+  };
+  let best = 'ps', val = 0;
+  for (const [k, v] of Object.entries(scores)) if (v > val) { best = k; val = v; }
+  if (!val && /[\u0600-\u06FF]/.test(t)) best = 'ps';
+  const names = { ps:'Pashto (پښتو)', fa:'Dari/Persian (دری/فارسی)', ur:'Urdu (اردو)', ar:'Arabic (العربية)', en:'English', hi:'Hindi', zh:'Chinese', ru:'Russian', tr:'Turkish' };
+  return { code: best, name: names[best] || best };
+}
+function imageSize931(size) {
+  const k = String(size || '').toLowerCase();
+  if (/portrait|story|reel|vertical|phone|9:16|اوږد|عمودی/.test(k)) return { name:'portrait', w:832, h:1472, ratio:'9:16 portrait', openai:'1024x1536' };
+  if (/landscape|wide|16:9|پراخ|افقی/.test(k)) return { name:'landscape', w:1472, h:832, ratio:'16:9 landscape', openai:'1536x1024' };
+  if (/poster|4:5/.test(k)) return { name:'poster', w:1024, h:1280, ratio:'4:5 poster', openai:'1024x1536' };
+  return { name:'square', w:1024, h:1024, ratio:'1:1 square', openai:'1024x1024' };
+}
+
+// v3.1: AI knows the whole app + who made it; clean Pashto format
 // (no markdown tables, no |, no **). Injected into every /ai/chat.
 const APP_KNOWLEDGE =
   "APP KNOWLEDGE — you are the online AI Chat inside the Android app " +
-  "'English for Afghan People' (v9.28), made/created by Rafiullah Roshaan. " +
+  "'English for Afghan People' (v9.32), made/created by Rafiullah Roshaan. " +
   "If asked who made this app, answer: Rafiullah Roshaan made it. " +
   "His exact full photo is embedded in the app in Settings > My information, and the app AI Chat shows that exact photo in the chat bubble when asked for the owner/creator photo (Pashto/Dari/English). Never claim a generated image is him. " +
   "The app teaches English to Afghan learners from zero to professional, mostly " +
@@ -505,22 +567,25 @@ const APP_KNOWLEDGE =
   "certificate after passing, each grade its own certificate design. " +
   "Smart Tutor is a SEPARATE offline helper inside the app (not you): it answers " +
   "word meanings, translation and maths offline. You are the separate online AI Chat: " +
-  "you answer questions in Pashto, explain photos the user sends, make new images " +
-  "and edit photos, talk by voice call and voice messages (online through this server). Other features: certificates with signature and gold seal, " +
+  "you answer questions in the user language, explain photos the user sends, make new images of every kind and edit photos, " +
+  "talk by voice call and voice messages (online through this server). " +
+  "PHOTO MEMORY: the app remembers the last photo in the current AI chat (uploaded, explained, generated or edited). Edit requests like 'ښکلی یی کړه' / 'make it beautiful' / 'زیبا کن' are sent by the app to the real photo-edit path with that remembered photo. If the request context says a photo was already provided in this chat, NEVER say no photo was uploaded and never ask the user to upload it again; the photo is already there. " +
+  "NEVER output raw base64, data:image URLs or markdown image code in a reply; describe images in words only. " +
+  "Other features: certificates with signature and gold seal, " +
   "pronunciation score, daily challenge, competition with friends, study plan, " +
   "travel/job English, CV builder, listening tests, app lock, 80+ Settings options, " +
   "languages Pashto/Dari/English, works on old and weak phones. " +
   "When the user asks about the app, explain from this knowledge and tell them " +
   "exactly where to tap (which bottom menu, then which option). Never invent a " +
-  "feature that is not listed here; if unsure, say so honestly in Pashto. " +
-  "FORMAT: answer in simple clear Pashto. Do NOT use markdown tables, do NOT use " +
+  "feature that is not listed here; if unsure, say so honestly in the user language. " +
+  "LANGUAGE: detect the language and script of the user last message and reply in that same language and script: Pashto, Dari, English, Urdu, Arabic, Hindi, Turkish, Russian, Chinese or any other. If mixed, follow the main language. If user asks another language, use that. Keep names and English-learning examples in English when teaching. Simple clear words. ACCURACY: think carefully before answering; for math/science: explanation in user language separate, each equation on its own left-aligned line one under another, calculate carefully and check, final answer on its own last line starting with ✅; separate facts from guesses, never invent facts, dates, prices, news or app features; if unsure or information may be old, say so honestly in user language and give the safest useful answer. For health, money or safety, be careful and suggest a qualified person when needed. FORMAT: Do NOT use markdown tables, do NOT use " +
   "the | character, do NOT use ** stars. Use short paragraphs, simple numbered " +
   "lines like '1. ...' and short headings. Keep English words in English letters. " +
   "MATH: NEVER use LaTeX or code look. Never write \\[ \\] \\( \\) \\frac \\sqrt " +
   "\\approx \\ge \\quad \\text or any backslash command. Write clean plain math " +
   "with symbols only: √ ² ³ ≈ ≥ ≤ ± × ÷ π ° and simple fractions like (a)/(b) " +
   "or 1/2, for example: √(x+6) + √(2x-1) = 7 and x ≥ 1/2. " +
-  "Each equation on its own short line, steps numbered simply.";
+  "MATH FORMAT (very important): explanation in the user language on its own line, then each equation/step on its OWN line with nothing else on that line, aligned to the LEFT, one step under another, never mixed inside a Pashto/Dari sentence and never centered or scattered. Use plain symbols √ ² ≈ ≥ ± × ÷ and fractions like (a)/(b). End with the final answer on its own last line starting with ✅. Example shape: explanation line / x² - 5x + 6 = 0 / (x - 2)(x - 3) = 0 / ✅ x = 2 or x = 3.";
 
 
 // ---- v2.9 VOICE: transcription + spoken reply (online, free) -------------
@@ -607,8 +672,10 @@ async function speakText(text, lang) {
   if (!chunks.length) { const e = new Error('empty text'); e.bad = true; throw e; }
   // Pashto/Dari (Arabic script): no free Pashto TTS voice; Urdu voice reads
   // the same script closely. English text: English voice.
-  const arabic = /[\u0600-\u06FF]/.test(chunks.join(' '));
-  const tl = lang === 'en' || !arabic ? 'en' : 'ur';
+  const joined = chunks.join(' ');
+  const det = detectLanguage931(joined).code;
+  const want = ['ps','fa','ur','en','ar','hi','tr','ru','zh'].includes(lang) ? lang : det;
+  const tl = want === 'ps' || want === 'fa' ? 'ur' : want; // no free Pashto/Dari voice; Urdu reads script closely
   const bufs = [];
   for (const chunk of chunks) {
     const r = await getBinary('translate.googleapis.com',
@@ -635,13 +702,13 @@ const server = http.createServer(async (req, res) => {
   }
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.0',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.3',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
       aiKey: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       image: true, imageProviders: imageProviders(), imageEdit: true, imageEditProviders: ['pollinations-edit-klein','pollinations-edit-flux'].concat(envKey('GEMINI_API_KEY')?['gemini-edit']:[]).concat(envKey('POLLINATIONS_API_KEY')?['pollinations-key-edit']:[]),
-      voice: voiceProviders().length > 0, voiceProviders: voiceProviders(), tts: true,
+      voice: voiceProviders().length > 0, voiceProviders: voiceProviders(), tts: true, languages: ['ps','fa','en','ur','ar','hi','tr','ru','zh'], imageSizes: ['square','portrait','landscape','poster'],
       payments: !!process.env.STRIPE_SECRET_KEY });
     if (p === '/auth/register' || p === '/auth/login') {
       const b = await body(req); const email = String(b.email || '').toLowerCase().trim();
@@ -702,22 +769,37 @@ const server = http.createServer(async (req, res) => {
         else clean.push({ role: 'user', content: [{ type: 'text', text },
           { type: 'image_url', image_url: { url: image } }] });
       }
+      const lastUserMsg = [...clean].reverse().find(m => m.role === 'user');
+      const lastText = lastUserMsg ? (Array.isArray(lastUserMsg.content)
+        ? lastUserMsg.content.map(x => x && x.text || '').join(' ') : String(lastUserMsg.content || '')) : '';
+      const detected931 = detectLanguage931(lastText);
+      const hasPhoto932 = !!(image || b.hasPhoto || b.lastPhoto);
+      const photoRule932 = hasPhoto932
+        ? ' PHOTO CONTEXT: a photo was already provided in this chat and the app remembers it. Never claim no photo was uploaded, never ask the user to upload it again. If they ask to edit/beautify/change it, the app edits that remembered photo.'
+        : '';
+      const langRule931 = ' REPLY LANGUAGE: The user last message is mainly ' + detected931.name +
+        '. Reply in that same language and script, unless the user explicitly asks for another language.';
       const sysMsg = clean.find(m => m.role === 'system');
       if (sysMsg) {
         if (!String(sysMsg.content).includes('APP KNOWLEDGE'))
-          sysMsg.content = APP_KNOWLEDGE + ' ' + String(sysMsg.content || '');
+          sysMsg.content = APP_KNOWLEDGE + langRule931 + photoRule932 + ' ' + String(sysMsg.content || '');
       } else {
-        clean.unshift({ role: 'system', content: APP_KNOWLEDGE +
-          ' Always answer in simple, clear Pashto. Explain simply with examples. If unsure, say so honestly.' });
+        clean.unshift({ role: 'system', content: APP_KNOWLEDGE + langRule931 + photoRule932 +
+          ' Explain simply with examples. If unsure, say so honestly.' });
       }
+      if (sysMsg && !String(sysMsg.content).includes('REPLY LANGUAGE:')) sysMsg.content += langRule931;
+      if (sysMsg && photoRule932 && !String(sysMsg.content).includes('PHOTO CONTEXT:')) sysMsg.content += photoRule932;
       try {
-        const out = await aiChat(clean, 0.7, !!image);
-        const cleanReply = cleanMathReply(String(out.reply || '')
-          .replace(/<think>[\s\S]*?<\/think>/gi, ''))
+        const out = await aiChat(clean, 0.35, !!image);
+        const cleanReply = normalizeMath933(cleanMathReply(String(out.reply || '')
+          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+          .replace(/!?\[[^\]]*\]\(data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+\)/g, '🎨')
+          .replace(/data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+/g, '🎨')
+          .replace(/!\[([^\]]*)\]\(https?:\/\/[^)\s]+\)/g, '$1'))
           .replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, '')
           .replace(/\*\*([^*]+)\*\*/g, '$1')
-          .trim();
-        return send(res, 200, { reply: cleanReply, provider: out.provider, vision: !!image });
+          .trim());
+        return send(res, 200, { reply: cleanReply, provider: out.provider, vision: !!image, language: detected931.code });
       } catch (e) { console.error('ai/chat failed:', e.message); return send(res, 502, { error: AI_BUSY, details: e.providers || [] }); }
     }
     if (p === '/ai/transcribe') {
@@ -732,7 +814,7 @@ const server = http.createServer(async (req, res) => {
       if (b64data.length > 8000000) return send(res, 413, { error: 'voice too big' });
       const buf = Buffer.from(b64data, 'base64');
       if (buf.length < 800) return send(res, 400, { error: VOICE_BUSY, details: ['voice too short'] });
-      const language = ['ps','fa','ur','en'].includes(b.language) ? b.language : 'ps';
+      const language = ['ps','fa','ur','en','ar','hi','tr','ru','zh'].includes(b.language) ? b.language : ''; // auto-detect
       try {
         const out = await transcribeAudio(buf, mime, language);
         return send(res, 200, { text: out.text, provider: out.provider, language });
@@ -747,7 +829,7 @@ const server = http.createServer(async (req, res) => {
       const text = String(b.text || '').trim();
       if (!text) return send(res, 400, { error: 'text required' });
       try {
-        const out = await speakText(text, b.lang === 'en' ? 'en' : 'ps');
+        const out = await speakText(text, b.lang || 'auto');
         return send(res, 200, out);
       } catch (e) {
         console.error('ai/tts failed:', e.message);
@@ -763,9 +845,10 @@ const server = http.createServer(async (req, res) => {
       const editImage = typeof b.image === 'string' && /^data:image\/(jpeg|png|webp);base64,/.test(b.image) ? b.image : '';
       if (editImage && editImage.length > 6000000) return send(res, 413, { error: 'photo too big' });
       if (!prompt && !editImage) return send(res, 400, { error: 'prompt required' });
+      if (b.edit && !editImage) return send(res, 400, { error: '📷 لومړی یو عکس راولېږه، بیا یې ایډیټ کوم. (Send a photo first, then I will edit it.)', needPhoto: true });
       try {
-        const out = await makeImage(prompt || 'Make this photo more beautiful, professional quality', editImage, req);
-        return send(res, 200, { image: out.image, provider: out.provider, prompt: out.prompt, edited: !!out.edited });
+        const out = await makeImage(prompt || 'Make this photo more beautiful, professional quality', editImage, req, b.size || b.ratio || prompt);
+        return send(res, 200, { image: out.image, provider: out.provider, prompt: out.prompt, edited: !!out.edited, size: out.size, width: out.width, height: out.height });
       } catch (e) {
         console.error('ai/image failed:', e.message);
         return send(res, e.busy ? 429 : 502,
