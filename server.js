@@ -1,4 +1,4 @@
-// Roshan Server v2.4 — Afghan Business Maker Pro + English for Afghan People AI chat
+// Roshan Server v2.5 — Afghan Business Maker Pro + English for Afghan People AI chat
 // (zero dependencies, Node 18+). Run: node server.js
 //
 // FREE AI (no money, no bank card) — set ONE of these in Render → Environment:
@@ -8,7 +8,7 @@
 //   OPENAI_API_KEY      paid (optional, only if you ever buy it)
 // v2.3 PHOTO / VISION: /ai/chat also accepts an image (data URL in
 // "image", or an image_url part in the last user message) and explains
-// it. Vision providers: Gemini, Groq (llama-4-scout), OpenRouter,
+// it. Vision providers: Gemini, Groq (qwen3.8 vision), OpenRouter,
 // OpenAI — whichever free/paid key is set. No-key fallbacks are
 // text-only, so a photo with no key gets an honest busy message.
 // v2.4 IMAGE GENERATION: POST /ai/image {prompt} makes a picture for
@@ -79,7 +79,7 @@ async function openAiStyle(host, pathName, key, model, messages, temperature, ti
   const j = JSON.parse(r.text);
   const text = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
   if (!text) throw new Error(host + ' empty reply');
-  return String(text).trim();
+  return String(text).replace(/<think>[\s\S]*?<\/think>/gi,'').trim();
 }
 async function geminiChat(messages, temperature) {
   const model = process.env.GEMINI_MODEL || 'gemini-flash-latest';
@@ -111,7 +111,7 @@ async function aiChat(messages, temperature, hasImage) {
   // v2.3: photos only go to vision-capable providers (key required);
   // text keeps the full free chain including no-key fallbacks.
   const chain = hasImage
-    ? aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n))
+    ? aiProviders().filter(n => ['gemini','groq','openrouter','openai','pollinations-free'].includes(n))
     : aiProviders();
   if (hasImage && !chain.length) {
     const e0 = new Error('no vision provider key set');
@@ -123,8 +123,8 @@ async function aiChat(messages, temperature, hasImage) {
       if (name === 'gemini') return { reply: await geminiChat(messages, temperature), provider: name };
       if (name === 'groq') { // llama-3.3-70b-versatile was retired on Groq free tier (2026-08-16)
         const models = hasImage
-          ? [process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct',
-             'meta-llama/llama-4-maverick-17b-128e-instruct']
+          ? [process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
+             'qwen/qwen3.6-27b']
           : [process.env.GROQ_MODEL || 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
         let lastErr;
         for (const model of [...new Set(models)]) {
@@ -141,7 +141,7 @@ async function aiChat(messages, temperature, hasImage) {
       if (name === 'llm7-free') return { reply: await openAiStyle('api.llm7.io', '/v1/chat/completions',
         '', process.env.LLM7_MODEL || 'gpt-oss:20b', messages, temperature, 15000), provider: name };
       if (name === 'pollinations-free') return { reply: await openAiStyle('text.pollinations.ai', '/openai',
-        '', process.env.POLLINATIONS_MODEL || 'gpt-oss', messages, temperature, 15000), provider: name };
+        '', hasImage ? (process.env.POLLINATIONS_VISION_MODEL || 'openai') : (process.env.POLLINATIONS_MODEL || 'gpt-oss'), messages, temperature, hasImage ? 45000 : 15000), provider: name };
     } catch (e) { errors.push(name + ': ' + e.message); }
   }
   const err = new Error('all AI providers failed (' + errors.join('; ') + ')');
@@ -181,7 +181,7 @@ async function pollinationsImage(prompt) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const seed = Math.floor(Math.random() * 1e9);
     const pathName = '/prompt/' + encodeURIComponent(prompt) +
-      '?width=1024&height=1024&seed=' + seed + '&nologo=true&safe=true';
+      '?width=1024&height=1024&seed=' + seed + '&model=flux&enhance=true&nologo=true&safe=true&private=true';
     const r = await getBinary('image.pollinations.ai', pathName, {}, 90000);
     if (r.code === 402 || r.code === 429) {
       let retry = 45;
@@ -232,13 +232,23 @@ function imageProviders() {
   if (envKey('OPENAI_API_KEY')) list.push('openai-image');
   return list;
 }
-async function makeImage(prompt) {
+async function makeImage(prompt, editImage) {
   // Pashto/Dari prompt -> English image prompt via free chat AI (best effort)
   let english = prompt;
-  if (/[\u0600-\u06FF]/.test(prompt)) {
+  if (editImage) {
+    // Photo edit: vision describes the photo + requested change, then
+    // free image model creates the edited version (new image, similar).
     try {
       const out = await aiChat([
-        { role: 'system', content: 'You turn a user request into ONE detailed English prompt for an AI image generator. Reply ONLY with the English image prompt, no quotes, no explanation. Keep the user meaning exactly; add style, colours, lighting details.' },
+        { role: 'system', content: 'You create ONE detailed English prompt for an AI image generator to EDIT/recreate the user photo with their requested change. Describe the photo subjects, pose, clothes, background and colours accurately, then apply ONLY the requested change. Reply ONLY with the English image prompt, ultra detailed, sharp focus, professional quality.' },
+        { role: 'user', content: [{ type: 'text', text: 'Edit request: ' + prompt }, { type: 'image_url', image_url: { url: editImage } }] }], 0.4, true);
+      const tx = String(out.reply || '').trim();
+      if (tx && tx.length > 10 && tx.length < 1200) english = tx;
+    } catch (e) { /* fall through */ }
+  } else if (/[\u0600-\u06FF]/.test(prompt)) {
+    try {
+      const out = await aiChat([
+        { role: 'system', content: 'You turn a user request into ONE detailed English prompt for an AI image generator. Reply ONLY with the English image prompt, no quotes, no explanation. Keep the user meaning exactly; add rich detail, sharp focus, professional composition, beautiful colours, cinematic lighting, ultra detailed, high quality like a professional illustration/photo as fits the request.' },
         { role: 'user', content: prompt }], 0.4, false);
       const t = String(out.reply || '').trim().replace(/^["']|["']$/g, '');
       if (t && t.length > 3 && t.length < 900) english = t;
@@ -267,7 +277,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.4',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.5',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
@@ -346,9 +356,11 @@ const server = http.createServer(async (req, res) => {
       // Pollinations free image service (1 image / ~45s per network).
       const b = await body(req);
       const prompt = String(b.prompt || '').trim().slice(0, 1000);
-      if (!prompt) return send(res, 400, { error: 'prompt required' });
+      const editImage = typeof b.image === 'string' && /^data:image\/(jpeg|png|webp);base64,/.test(b.image) ? b.image : '';
+      if (editImage && editImage.length > 6000000) return send(res, 413, { error: 'photo too big' });
+      if (!prompt && !editImage) return send(res, 400, { error: 'prompt required' });
       try {
-        const out = await makeImage(prompt);
+        const out = await makeImage(prompt || 'Make this photo more beautiful, professional quality', editImage);
         return send(res, 200, { image: out.image, provider: out.provider, prompt: out.prompt });
       } catch (e) {
         console.error('ai/image failed:', e.message);
