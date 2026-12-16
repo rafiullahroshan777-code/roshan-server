@@ -1,4 +1,4 @@
-// Roshan Server v2.5 — Afghan Business Maker Pro + English for Afghan People AI chat
+// Roshan Server v2.6 — Afghan Business Maker Pro + English for Afghan People AI chat
 // (zero dependencies, Node 18+). Run: node server.js
 //
 // FREE AI (no money, no bank card) — set ONE of these in Render → Environment:
@@ -270,6 +270,36 @@ async function makeImage(prompt, editImage) {
 }
 const IMAGE_BUSY = 'وړیا عکس اوس بوخت دی، یوه دقیقه وروسته بیا هڅه وکړه. (Free image making is busy, try again in 1 minute.)';
 
+
+// v2.6: AI knows the whole app + who made it; clean Pashto format
+// (no markdown tables, no |, no **). Injected into every /ai/chat.
+const APP_KNOWLEDGE =
+  "APP KNOWLEDGE — you are the online AI Chat inside the Android app " +
+  "'English for Afghan People' (v9.20), made/created by Rafiullah Roshaan. " +
+  "If asked who made this app, answer: Rafiullah Roshaan made it. " +
+  "The app teaches English to Afghan learners from zero to professional, mostly " +
+  "100% offline; only this AI Chat is online and needs a little internet. " +
+  "Bottom menus: Home, Path, Topics, Academy, Tests, Account. " +
+  "Content: 51,736 English words with Pashto meaning, pronunciation and examples; " +
+  "30,000 sentences; over 2,200 Islamic words; 92 dialogues; 63 grammar topics; " +
+  "12 tenses; 60 Path lessons; IELTS 60 lessons and TOEFL 60 lessons; 199 verbs; " +
+  "25 stories; exams (100 marks, pass 60). Academy: Math, Chemistry, Physics, " +
+  "Biology and English, Grades 1-12, lessons in order, exam after lessons, " +
+  "certificate after passing, each grade its own certificate design. " +
+  "Smart Tutor is a SEPARATE offline helper inside the app (not you): it answers " +
+  "word meanings, translation and maths offline. You are the separate online AI Chat: " +
+  "you answer questions in Pashto, explain photos the user sends, make new images " +
+  "and edit photos. Other features: certificates with signature and gold seal, " +
+  "pronunciation score, daily challenge, competition with friends, study plan, " +
+  "travel/job English, CV builder, listening tests, app lock, 80+ Settings options, " +
+  "languages Pashto/Dari/English, works on old and weak phones. " +
+  "When the user asks about the app, explain from this knowledge and tell them " +
+  "exactly where to tap (which bottom menu, then which option). Never invent a " +
+  "feature that is not listed here; if unsure, say so honestly in Pashto. " +
+  "FORMAT: answer in simple clear Pashto. Do NOT use markdown tables, do NOT use " +
+  "the | character, do NOT use ** stars. Use short paragraphs, simple numbered " +
+  "lines like '1. ...' and short headings. Keep English words in English letters.";
+
 const AI_BUSY = 'وړیا AI اوس بوخت دی، یوه دقیقه وروسته بیا هڅه وکړه. (Free AI is busy now, try again in 1 minute.)';
 
 const server = http.createServer(async (req, res) => {
@@ -277,7 +307,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.5',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.6',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
@@ -343,11 +373,22 @@ const server = http.createServer(async (req, res) => {
         else clean.push({ role: 'user', content: [{ type: 'text', text },
           { type: 'image_url', image_url: { url: image } }] });
       }
-      if (!clean.some(m => m.role === 'system'))
-        clean.unshift({ role: 'system', content: 'Always answer in simple, clear Pashto. Explain simply with examples. If unsure, say so honestly.' });
+      const sysMsg = clean.find(m => m.role === 'system');
+      if (sysMsg) {
+        if (!String(sysMsg.content).includes('APP KNOWLEDGE'))
+          sysMsg.content = APP_KNOWLEDGE + ' ' + String(sysMsg.content || '');
+      } else {
+        clean.unshift({ role: 'system', content: APP_KNOWLEDGE +
+          ' Always answer in simple, clear Pashto. Explain simply with examples. If unsure, say so honestly.' });
+      }
       try {
         const out = await aiChat(clean, 0.7, !!image);
-        return send(res, 200, { reply: out.reply, provider: out.provider, vision: !!image });
+        const cleanReply = String(out.reply || '')
+          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+          .replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, '')
+          .replace(/\*\*([^*]+)\*\*/g, '$1')
+          .trim();
+        return send(res, 200, { reply: cleanReply, provider: out.provider, vision: !!image });
       } catch (e) { console.error('ai/chat failed:', e.message); return send(res, 502, { error: AI_BUSY, details: e.providers || [] }); }
     }
     if (p === '/ai/image') {
