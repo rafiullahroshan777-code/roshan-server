@@ -492,7 +492,7 @@ function cleanMathReply(text) {
     .replace(/\n{3,}/g, '\n\n');
 }
 
-// ---- v3.3 math layout: one step per line, left-aligned in app ------------
+// ---- v3.4 math layout: one step per line, left-aligned in app ------------
 function normalizeMath933(text) {
   let t = String(text || '')
     .replace(/!?\[[^\]]*\]\(data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+\)/gi, '')
@@ -518,6 +518,19 @@ function normalizeMath933(text) {
     out.push(line);
   }
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+// ---- v3.4: preserve display LaTeX for app math renderer -----------------
+function normalizeMath934(text) {
+  let t = String(text || '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/!?\[[^\]]*\]\(data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+\)/gi, '')
+    .replace(/data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+/gi, '')
+    .replace(/\b[A-Za-z0-9+/]{120,}={0,2}\b/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1');
+  // multi-line display blocks -> one line each
+  t = t.replace(/\$\$([\s\S]*?)\$\$/g, (m, g) => '\n$$' + g.replace(/\s*\n\s*/g, ' ').trim() + '$$\n')
+       .replace(/\\\[([\s\S]*?)\\\]/g, (m, g) => '\n$$' + g.replace(/\s*\n\s*/g, ' ').trim() + '$$\n');
+  return t.replace(/\n{3,}/g, '\n\n').trim();
 }
 // ---- end clean math ------------------------------------------------------
 
@@ -578,14 +591,17 @@ const APP_KNOWLEDGE =
   "When the user asks about the app, explain from this knowledge and tell them " +
   "exactly where to tap (which bottom menu, then which option). Never invent a " +
   "feature that is not listed here; if unsure, say so honestly in the user language. " +
-  "LANGUAGE: detect the language and script of the user last message and reply in that same language and script: Pashto, Dari, English, Urdu, Arabic, Hindi, Turkish, Russian, Chinese or any other. If mixed, follow the main language. If user asks another language, use that. Keep names and English-learning examples in English when teaching. Simple clear words. ACCURACY: think carefully before answering; for math/science: explanation in user language separate, each equation on its own left-aligned line one under another, calculate carefully and check, final answer on its own last line starting with ✅; separate facts from guesses, never invent facts, dates, prices, news or app features; if unsure or information may be old, say so honestly in user language and give the safest useful answer. For health, money or safety, be careful and suggest a qualified person when needed. FORMAT: Do NOT use markdown tables, do NOT use " +
+  "LANGUAGE: detect the language and script of the user last message and reply in that same language and script: Pashto, Dari, English, Urdu, Arabic, Hindi, Turkish, Russian, Chinese or any other. If mixed, follow the main language. If user asks another language, use that. Keep names and English-learning examples in English when teaching. Simple clear words. ACCURACY: think carefully before answering; for math/science: explanation in user language separate, each equation as display LaTeX $$...$$ on its own line, calculate carefully and check, final answer boxed $$\\boxed{...}$$ on its own last line; separate facts from guesses, never invent facts, dates, prices, news or app features; if unsure or information may be old, say so honestly in user language and give the safest useful answer. For health, money or safety, be careful and suggest a qualified person when needed. FORMAT: Do NOT use markdown tables, do NOT use " +
   "the | character, do NOT use ** stars. Use short paragraphs, simple numbered " +
   "lines like '1. ...' and short headings. Keep English words in English letters. " +
-  "MATH: NEVER use LaTeX or code look. Never write \\[ \\] \\( \\) \\frac \\sqrt " +
-  "\\approx \\ge \\quad \\text or any backslash command. Write clean plain math " +
-  "with symbols only: √ ² ³ ≈ ≥ ≤ ± × ÷ π ° and simple fractions like (a)/(b) " +
-  "or 1/2, for example: √(x+6) + √(2x-1) = 7 and x ≥ 1/2. " +
-  "MATH FORMAT (very important): explanation in the user language on its own line, then each equation/step on its OWN line with nothing else on that line, aligned to the LEFT, one step under another, never mixed inside a Pashto/Dari sentence and never centered or scattered. Use plain symbols √ ² ≈ ≥ ± × ÷ and fractions like (a)/(b). End with the final answer on its own last line starting with ✅. Example shape: explanation line / x² - 5x + 6 = 0 / (x - 2)(x - 3) = 0 / ✅ x = 2 or x = 3.";
+  "MATH FORMAT (very important, like ChatGPT): explanation in the user language " +
+  "on its own line, then each equation/step on its OWN line as display LaTeX " +
+  "between $$ and $$ (the app renders it centered and beautiful), never mixed " +
+  "inside a sentence. Use \\frac{a}{b} stacked fractions, \\int_0^1 integrals " +
+  "with limits, \\sqrt{x}, \\lim_{x\\to 0}, \\pi, \\theta, ^2, _2. Chemistry " +
+  "subscripts e.g. $$2H_2 + O_2 \\to 2H_2O$$. End with final answer boxed: " +
+  "$$\\boxed{x = 2}$$. Example: explanation / $$x^2-5x+6=0$$ / " +
+  "$$(x-2)(x-3)=0$$ / $$\\boxed{x=2 \\text{ or } x=3}$$.";
 
 
 // ---- v2.9 VOICE: transcription + spoken reply (online, free) -------------
@@ -702,7 +718,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.3',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.4',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
@@ -791,14 +807,14 @@ const server = http.createServer(async (req, res) => {
       if (sysMsg && photoRule932 && !String(sysMsg.content).includes('PHOTO CONTEXT:')) sysMsg.content += photoRule932;
       try {
         const out = await aiChat(clean, 0.35, !!image);
-        const cleanReply = normalizeMath933(cleanMathReply(String(out.reply || '')
+        const cleanReply = normalizeMath934(String(out.reply || '')
           .replace(/<think>[\s\S]*?<\/think>/gi, '')
           .replace(/!?\[[^\]]*\]\(data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+\)/g, '🎨')
           .replace(/data:image\/[a-z]+;base64,[A-Za-z0-9+/=]+/g, '🎨')
           .replace(/!\[([^\]]*)\]\(https?:\/\/[^)\s]+\)/g, '$1'))
           .replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, '')
           .replace(/\*\*([^*]+)\*\*/g, '$1')
-          .trim());
+          .trim();
         return send(res, 200, { reply: cleanReply, provider: out.provider, vision: !!image, language: detected931.code });
       } catch (e) { console.error('ai/chat failed:', e.message); return send(res, 502, { error: AI_BUSY, details: e.providers || [] }); }
     }
