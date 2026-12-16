@@ -1,4 +1,4 @@
-// Roshan Server v2.3 — Afghan Business Maker Pro + English for Afghan People AI chat
+// Roshan Server v2.4 — Afghan Business Maker Pro + English for Afghan People AI chat
 // (zero dependencies, Node 18+). Run: node server.js
 //
 // FREE AI (no money, no bank card) — set ONE of these in Render → Environment:
@@ -11,6 +11,13 @@
 // it. Vision providers: Gemini, Groq (llama-4-scout), OpenRouter,
 // OpenAI — whichever free/paid key is set. No-key fallbacks are
 // text-only, so a photo with no key gets an honest busy message.
+// v2.4 IMAGE GENERATION: POST /ai/image {prompt} makes a picture for
+// FREE (no money, no key) via Pollinations image service. Free limit:
+// about 1 image every 45 seconds per network — if busy, the app says
+// so honestly in Pashto and the user retries in a minute. Pashto/Dari
+// prompts are first translated to an English image prompt by the free
+// chat AI (Groq key etc.) when available. If GEMINI_API_KEY or
+// OPENAI_API_KEY is set, those image models are tried as fallback.
 // With NO key at all the server still tries free no-key providers
 // (LLM7 + Pollinations). They are rate-limited and can be busy, so a free
 // Gemini key is strongly recommended. Keys live ONLY here on the server —
@@ -141,6 +148,118 @@ async function aiChat(messages, temperature, hasImage) {
   err.providers = errors;
   throw err;
 }
+
+// ---- Free image generation (v2.4) -------------------------------------------
+// Primary: Pollinations image service — free, no key, no money.
+// Free limit ~1 image / 45s per network (HTTP 402 FREE_LIMIT when busy).
+// Fallbacks only if a key is set: Gemini image, OpenAI image (paid).
+function getBinary(host, pathName, headers, timeoutMs, redirects) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({ host, path: pathName, method: 'GET',
+      headers: { 'User-Agent': 'Mozilla/5.0 (RoshanServer)', ...(headers || {}) } },
+      res => {
+        if ([301,302,303,307,308].includes(res.statusCode) && res.headers.location && (redirects||0) < 4) {
+          res.resume();
+          try { const u = new URL(res.headers.location);
+            return resolve(getBinary(u.hostname, u.pathname + u.search, headers, timeoutMs, (redirects||0)+1));
+          } catch (e) { return reject(e); }
+        }
+        const chunks = []; let total = 0;
+        res.on('data', c => { total += c.length; if (total > 12e6) req.destroy(new Error('image too big')); else chunks.push(c); });
+        res.on('end', () => resolve({ code: res.statusCode,
+          type: String(res.headers['content-type'] || ''), buf: Buffer.concat(chunks) }));
+      });
+    req.setTimeout(timeoutMs || 90000, () => req.destroy(new Error('timeout')));
+    req.on('error', reject); req.end();
+  });
+}
+async function pollinationsImage(prompt) {
+  // Free tier = 1 image / 45s per network. If busy, wait the stated
+  // retry time on the server and try again (app waits up to ~165s),
+  // so the user usually still gets the image instead of an error.
+  let waited = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const seed = Math.floor(Math.random() * 1e9);
+    const pathName = '/prompt/' + encodeURIComponent(prompt) +
+      '?width=1024&height=1024&seed=' + seed + '&nologo=true&safe=true';
+    const r = await getBinary('image.pollinations.ai', pathName, {}, 90000);
+    if (r.code === 402 || r.code === 429) {
+      let retry = 45;
+      try { const m = r.buf.toString('utf8').match(/Retry after (\d+)s/); if (m) retry = +m[1]; } catch (e) {}
+      if (attempt < 2 && waited + retry <= 100) {
+        waited += retry + 2;
+        await new Promise(res => setTimeout(res, (retry + 2) * 1000));
+        continue;
+      }
+      const e = new Error('pollinations free limit, retry after ' + retry + 's');
+      e.busy = true; e.retryAfter = retry; throw e;
+    }
+    if (r.code !== 200 || !/^image\//.test(r.type) || r.buf.length < 3000)
+      throw new Error('pollinations HTTP ' + r.code + ' ' + r.type);
+    return { image: 'data:' + r.type.split(';')[0] + ';base64,' + r.buf.toString('base64'),
+      provider: 'pollinations-free' };
+  }
+  const e = new Error('pollinations free limit'); e.busy = true; e.retryAfter = 45; throw e;
+}
+async function geminiImage(prompt) {
+  const model = process.env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image';
+  const r = await postJson('generativelanguage.googleapis.com',
+    '/v1beta/models/' + model + ':generateContent',
+    { 'Content-Type': 'application/json', 'x-goog-api-key': envKey('GEMINI_API_KEY') },
+    { contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: { responseModalities: ['IMAGE'] } }, 90000);
+  if (r.code !== 200) throw new Error('gemini image HTTP ' + r.code);
+  const j = JSON.parse(r.text);
+  const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts || [];
+  const inline = parts.map(x => x.inlineData || x.inline_data).find(Boolean);
+  if (!inline || !inline.data) throw new Error('gemini image empty');
+  return { image: 'data:' + (inline.mimeType || inline.mime_type || 'image/png') + ';base64,' + inline.data,
+    provider: 'gemini-image' };
+}
+async function openaiImage(prompt) {
+  const r = await postJson('api.openai.com', '/v1/images/generations',
+    { 'Content-Type': 'application/json', Authorization: 'Bearer ' + envKey('OPENAI_API_KEY') },
+    { model: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-1', prompt, size: '1024x1024' }, 120000);
+  if (r.code !== 200) throw new Error('openai image HTTP ' + r.code);
+  const j = JSON.parse(r.text);
+  const b64img = j.data && j.data[0] && j.data[0].b64_json;
+  if (!b64img) throw new Error('openai image empty');
+  return { image: 'data:image/png;base64,' + b64img, provider: 'openai-image' };
+}
+function imageProviders() {
+  const list = ['pollinations-free'];
+  if (envKey('GEMINI_API_KEY')) list.push('gemini-image');
+  if (envKey('OPENAI_API_KEY')) list.push('openai-image');
+  return list;
+}
+async function makeImage(prompt) {
+  // Pashto/Dari prompt -> English image prompt via free chat AI (best effort)
+  let english = prompt;
+  if (/[\u0600-\u06FF]/.test(prompt)) {
+    try {
+      const out = await aiChat([
+        { role: 'system', content: 'You turn a user request into ONE detailed English prompt for an AI image generator. Reply ONLY with the English image prompt, no quotes, no explanation. Keep the user meaning exactly; add style, colours, lighting details.' },
+        { role: 'user', content: prompt }], 0.4, false);
+      const t = String(out.reply || '').trim().replace(/^["']|["']$/g, '');
+      if (t && t.length > 3 && t.length < 900) english = t;
+    } catch (e) { /* fall back to original prompt */ }
+  }
+  const errors = []; let busyErr = null;
+  for (const name of imageProviders()) {
+    try {
+      const out = name === 'pollinations-free' ? await pollinationsImage(english)
+        : name === 'gemini-image' ? await geminiImage(english)
+        : await openaiImage(english);
+      return { ...out, prompt: english };
+    } catch (e) { errors.push(name + ': ' + e.message); if (e.busy) busyErr = e; }
+  }
+  const err = new Error('all image providers failed (' + errors.join('; ') + ')');
+  err.providers = errors; err.busy = !!busyErr;
+  err.retryAfter = busyErr ? busyErr.retryAfter : 0;
+  throw err;
+}
+const IMAGE_BUSY = 'وړیا عکس اوس بوخت دی، یوه دقیقه وروسته بیا هڅه وکړه. (Free image making is busy, try again in 1 minute.)';
+
 const AI_BUSY = 'وړیا AI اوس بوخت دی، یوه دقیقه وروسته بیا هڅه وکړه. (Free AI is busy now, try again in 1 minute.)';
 
 const server = http.createServer(async (req, res) => {
@@ -148,11 +267,12 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.3',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.4',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
       aiKey: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
+      image: true, imageProviders: imageProviders(),
       payments: !!process.env.STRIPE_SECRET_KEY });
     if (p === '/auth/register' || p === '/auth/login') {
       const b = await body(req); const email = String(b.email || '').toLowerCase().trim();
@@ -219,6 +339,22 @@ const server = http.createServer(async (req, res) => {
         const out = await aiChat(clean, 0.7, !!image);
         return send(res, 200, { reply: out.reply, provider: out.provider, vision: !!image });
       } catch (e) { console.error('ai/chat failed:', e.message); return send(res, 502, { error: AI_BUSY, details: e.providers || [] }); }
+    }
+    if (p === '/ai/image') {
+      // v2.4 free image generation for English for Afghan People AI chat.
+      // No user account needed; app API_KEY check applies. No money:
+      // Pollinations free image service (1 image / ~45s per network).
+      const b = await body(req);
+      const prompt = String(b.prompt || '').trim().slice(0, 1000);
+      if (!prompt) return send(res, 400, { error: 'prompt required' });
+      try {
+        const out = await makeImage(prompt);
+        return send(res, 200, { image: out.image, provider: out.provider, prompt: out.prompt });
+      } catch (e) {
+        console.error('ai/image failed:', e.message);
+        return send(res, e.busy ? 429 : 502,
+          { error: IMAGE_BUSY, details: e.providers || [], retryAfter: e.retryAfter || 0 });
+      }
     }
     const user = auth(req);
     if (p === '/projects' && req.method === 'GET') {
