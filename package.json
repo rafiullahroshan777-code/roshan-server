@@ -1,0 +1,1 @@
+{"engines":{"node":">=18"},"name":"afghan-business-maker-backend","private":true,"scripts":{"start":"node server.js"},"version":"2.0.0"}
