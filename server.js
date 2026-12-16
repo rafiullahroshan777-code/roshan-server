@@ -1,4 +1,4 @@
-// Roshan Server v2.6 — Afghan Business Maker Pro + English for Afghan People AI chat
+// Roshan Server v2.8 — Afghan Business Maker Pro + English for Afghan People AI chat
 // (zero dependencies, Node 18+). Run: node server.js
 //
 // FREE AI (no money, no bank card) — set ONE of these in Render → Environment:
@@ -271,12 +271,112 @@ async function makeImage(prompt, editImage) {
 const IMAGE_BUSY = 'وړیا عکس اوس بوخت دی، یوه دقیقه وروسته بیا هڅه وکړه. (Free image making is busy, try again in 1 minute.)';
 
 
-// v2.6: AI knows the whole app + who made it; clean Pashto format
+
+// ---- v2.9 clean math: LaTeX -> plain symbols, NO code look -------------
+// \[ \] \( \) removed, \frac{a}{b} -> (a)/(b), \sqrt{x} -> √(x),
+// \approx ≈, \ge ≥, \pm ±, \cdot ×, ^2 ², \text{..}/\boxed{..} keep words.
+function bracedMath(s, i) {
+  let d = 0;
+  for (let j = i; j < s.length; j++) {
+    if (s[j] === '{') d++;
+    else if (s[j] === '}') { d--; if (d === 0) return [s.slice(i + 1, j), j + 1]; }
+  }
+  return [s.slice(i + 1), s.length];
+}
+function argMath(s, i) {
+  while (i < s.length && s[i] === ' ') i++;
+  if (i >= s.length) return ['', i];
+  if (s[i] === '{') return bracedMath(s, i);
+  if (s[i] === '\\') {
+    const m = s.slice(i).match(/^\\([a-zA-Z]+|.)/);
+    if (m) return [m[0], i + m[0].length];
+  }
+  return [s[i], i + 1];
+}
+function supSubMath(t, sup) {
+  const map = sup
+    ? { '0':'⁰','1':'¹','2':'²','3':'³','4':'⁴','5':'⁵','6':'⁶','7':'⁷','8':'⁸','9':'⁹','+':'⁺','-':'⁻','=':'⁼','(':'⁽',')':'⁾','n':'ⁿ','i':'ⁱ','x':'ˣ' }
+    : { '0':'₀','1':'₁','2':'₂','3':'₃','4':'₄','5':'₅','6':'₆','7':'₇','8':'₈','9':'₉','+':'₊','-':'₋','=':'₌','(':'₍',')':'₎','a':'ₐ','e':'ₑ','i':'ᵢ','n':'ₙ','x':'ₓ' };
+  let out = '';
+  for (const ch of t) { if (!map[ch]) return null; out += map[ch]; }
+  return out || null;
+}
+function cleanMathReply(text) {
+  const s = String(text == null ? '' : text)
+    .replace(/```[a-zA-Z]*\n?/g, '').replace(/```/g, '').replace(/`/g, '');
+  const sym = { approx:'≈', ge:'≥', geq:'≥', geqslant:'≥', le:'≤', leq:'≤', leqslant:'≤',
+    pm:'±', mp:'∓', cdot:'×', times:'×', div:'÷', ne:'≠', neq:'≠', equiv:'≡',
+    Rightarrow:'⇒', rightarrow:'→', leftarrow:'←', leftrightarrow:'↔',
+    infty:'∞', pi:'π', theta:'θ', alpha:'α', beta:'β', gamma:'γ', delta:'δ',
+    Delta:'Δ', lambda:'λ', mu:'μ', sigma:'σ', phi:'φ', omega:'ω', Omega:'Ω',
+    sum:'Σ', prod:'Π', int:'∫', in:'∈', notin:'∉', subset:'⊂', cup:'∪', cap:'∩',
+    ldots:'…', cdots:'…', dots:'…', circ:'°', degree:'°', angle:'∠', perp:'⊥',
+    parallel:'∥', propto:'∝', sim:'∼', cong:'≅', forall:'∀', exists:'∃',
+    quad:' ', qquad:'  ', enspace:' ', thinspace:' ', medspace:' ' };
+  const keep = { sin:1, cos:1, tan:1, cot:1, sec:1, csc:1, log:1, ln:1, lim:1,
+    max:1, min:1, exp:1, det:1, gcd:1, lcm:1 };
+  let out = '', i = 0;
+  while (i < s.length) {
+    const two = s.slice(i, i + 2);
+    if (two === '\\[' || two === '\\]' || two === '\\(' || two === '\\)' || two === '$$') { i += 2; continue; }
+    if (s[i] === '\\' && i + 1 < s.length) {
+      const m = s.slice(i).match(/^\\([a-zA-Z]+|.)/);
+      if (!m) { i++; continue; }
+      const cmd = m[1]; i += m[0].length;
+      if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac' || cmd === 'cfrac') {
+        let r = argMath(s, i); const a = r[0]; i = r[1];
+        r = argMath(s, i); const b = r[0]; i = r[1];
+        out += '(' + cleanMathReply(a).trim() + ')/(' + cleanMathReply(b).trim() + ')'; continue;
+      }
+      if (cmd === 'sqrt') {
+        while (i < s.length && s[i] === ' ') i++;
+        if (s[i] === '[') { const e = s.indexOf(']', i); i = e < 0 ? s.length : e + 1; }
+        const r = argMath(s, i); i = r[1];
+        out += '√(' + cleanMathReply(r[0]).trim() + ')'; continue;
+      }
+      if (['text','textbf','textit','boxed','mathrm','mathbf','mathit','mbox',
+           'operatorname','color','underline','overline'].includes(cmd)) {
+        const r = argMath(s, i); i = r[1];
+        if (cmd !== 'color') out += cleanMathReply(r[0]);
+        continue;
+      }
+      if (['left','right','big','Big','bigg','Bigg','displaystyle','limits','nolimits'].includes(cmd)) continue;
+      if (Object.prototype.hasOwnProperty.call(sym, cmd)) { out += sym[cmd]; continue; }
+      if (keep[cmd]) { out += cmd; continue; }
+      if (cmd.length === 1) {
+        if (cmd === '\\') out += '\n';
+        else if (',;:! '.includes(cmd)) out += ' ';
+        else out += cmd;
+        continue;
+      }
+      continue; // unknown LaTeX command: drop it, keep its argument text
+    }
+    if (s[i] === '^' || s[i] === '_') {
+      const sup = s[i] === '^'; i++;
+      const r = argMath(s, i); i = r[1];
+      if (r[0] === '\\circ') { out += '°'; continue; }
+      const a = cleanMathReply(r[0]);
+      const b = supSubMath(a, sup);
+      out += b !== null ? b : (sup ? '^' : '_') + '(' + a + ')';
+      continue;
+    }
+    if (s[i] === '{' || s[i] === '}' || s[i] === '$') { i++; continue; }
+    out += s[i]; i++;
+  }
+  return out.replace(/[ \t]{2,}/g, ' ')
+    .replace(/ +\n/g, '\n').replace(/\n +/g, '\n')
+    .replace(/([0-9A-Za-z\)\u00B2\u00B3])=([0-9A-Za-z\(\-])/g, '$1 = $2')
+    .replace(/\n{3,}/g, '\n\n');
+}
+// ---- end clean math ------------------------------------------------------
+
+// v2.9: AI knows the whole app + who made it; clean Pashto format
 // (no markdown tables, no |, no **). Injected into every /ai/chat.
 const APP_KNOWLEDGE =
   "APP KNOWLEDGE — you are the online AI Chat inside the Android app " +
-  "'English for Afghan People' (v9.20), made/created by Rafiullah Roshaan. " +
+  "'English for Afghan People' (v9.28), made/created by Rafiullah Roshaan. " +
   "If asked who made this app, answer: Rafiullah Roshaan made it. " +
+  "His exact full photo is embedded in the app in Settings > My information, and the app AI Chat shows that exact photo in the chat bubble when asked for the owner/creator photo (Pashto/Dari/English). Never claim a generated image is him. " +
   "The app teaches English to Afghan learners from zero to professional, mostly " +
   "100% offline; only this AI Chat is online and needs a little internet. " +
   "Bottom menus: Home, Path, Topics, Academy, Tests, Account. " +
@@ -289,7 +389,7 @@ const APP_KNOWLEDGE =
   "Smart Tutor is a SEPARATE offline helper inside the app (not you): it answers " +
   "word meanings, translation and maths offline. You are the separate online AI Chat: " +
   "you answer questions in Pashto, explain photos the user sends, make new images " +
-  "and edit photos. Other features: certificates with signature and gold seal, " +
+  "and edit photos, talk by voice call and voice messages (online through this server). Other features: certificates with signature and gold seal, " +
   "pronunciation score, daily challenge, competition with friends, study plan, " +
   "travel/job English, CV builder, listening tests, app lock, 80+ Settings options, " +
   "languages Pashto/Dari/English, works on old and weak phones. " +
@@ -298,7 +398,111 @@ const APP_KNOWLEDGE =
   "feature that is not listed here; if unsure, say so honestly in Pashto. " +
   "FORMAT: answer in simple clear Pashto. Do NOT use markdown tables, do NOT use " +
   "the | character, do NOT use ** stars. Use short paragraphs, simple numbered " +
-  "lines like '1. ...' and short headings. Keep English words in English letters.";
+  "lines like '1. ...' and short headings. Keep English words in English letters. " +
+  "MATH: NEVER use LaTeX or code look. Never write \\[ \\] \\( \\) \\frac \\sqrt " +
+  "\\approx \\ge \\quad \\text or any backslash command. Write clean plain math " +
+  "with symbols only: √ ² ³ ≈ ≥ ≤ ± × ÷ π ° and simple fractions like (a)/(b) " +
+  "or 1/2, for example: √(x+6) + √(2x-1) = 7 and x ≥ 1/2. " +
+  "Each equation on its own short line, steps numbered simply.";
+
+
+// ---- v2.9 VOICE: transcription + spoken reply (online, free) -------------
+// POST /ai/transcribe {audio:"data:audio/mp4;base64,...", language:"ps"}
+//   -> Groq Whisper (free, same GROQ_API_KEY already in Render; Pashto ps
+//      supported) with OpenAI Whisper fallback only if that key is set.
+// POST /ai/tts {text, lang} -> spoken MP3 (data URL). Pashto/Dari script is
+//   read with the close Urdu voice (no free Pashto TTS voice exists; the
+//   app says this honestly), English text with an English voice.
+const VOICE_BUSY = 'غږ اوس ونه پېژندل شو. انټرنېټ وګوره او بیا هڅه وکړه. (Voice was not recognized. Check internet and try again.)';
+function voiceProviders() {
+  const list = [];
+  if (envKey('GROQ_API_KEY')) list.push('groq-whisper');
+  if (envKey('OPENAI_API_KEY')) list.push('openai-whisper');
+  return list;
+}
+function postMultipart(host, pathName, headers, fields, fileField, filename, mime, buf, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const boundary = '----roshan' + crypto.randomBytes(12).toString('hex');
+    const parts = [];
+    for (const [k, v] of Object.entries(fields))
+      parts.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + k + '"\r\n\r\n' + v + '\r\n'));
+    parts.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + fileField +
+      '"; filename="' + filename + '"\r\nContent-Type: ' + mime + '\r\n\r\n'));
+    parts.push(buf);
+    parts.push(Buffer.from('\r\n--' + boundary + '--\r\n'));
+    const data = Buffer.concat(parts);
+    const req = https.request({ host, path: pathName, method: 'POST',
+      headers: { ...headers, 'Content-Type': 'multipart/form-data; boundary=' + boundary,
+        'Content-Length': data.length } },
+      res => { let d = ''; res.on('data', c => d += c);
+        res.on('end', () => resolve({ code: res.statusCode, text: d })); });
+    req.setTimeout(timeoutMs || 60000, () => req.destroy(new Error('timeout')));
+    req.on('error', reject); req.end(data);
+  });
+}
+async function transcribeAudio(buf, mime, language) {
+  const ext = /3gpp|amr/.test(mime) ? '3gp' : /mpeg|mp3/.test(mime) ? 'mp3'
+    : /wav/.test(mime) ? 'wav' : /ogg/.test(mime) ? 'ogg' : 'm4a';
+  const errors = [];
+  const tries = [];
+  if (envKey('GROQ_API_KEY')) tries.push({ name: 'groq-whisper', host: 'api.groq.com',
+    path: '/openai/v1/audio/transcriptions', key: envKey('GROQ_API_KEY'),
+    model: process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo' });
+  if (envKey('OPENAI_API_KEY')) tries.push({ name: 'openai-whisper', host: 'api.openai.com',
+    path: '/v1/audio/transcriptions', key: envKey('OPENAI_API_KEY'),
+    model: process.env.OPENAI_WHISPER_MODEL || 'whisper-1' });
+  if (!tries.length) {
+    const e = new Error('no voice key set');
+    e.providers = ['voice: no GROQ_API_KEY on server (free key, set it in Render Environment)'];
+    throw e;
+  }
+  for (const t of tries) {
+    try {
+      const fields = { model: t.model, response_format: 'json' };
+      if (language) fields.language = language;
+      const r = await postMultipart(t.host, t.path,
+        { Authorization: 'Bearer ' + t.key }, fields, 'file', 'voice.' + ext, mime, buf, 90000);
+      if (r.code !== 200) throw new Error(t.name + ' HTTP ' + r.code);
+      const j = JSON.parse(r.text);
+      const text = String(j.text || '').trim();
+      if (!text) throw new Error(t.name + ' empty transcript');
+      return { text, provider: t.name };
+    } catch (e) { errors.push(t.name + ': ' + e.message); }
+  }
+  const err = new Error('all voice providers failed (' + errors.join('; ') + ')');
+  err.providers = errors; throw err;
+}
+function ttsChunks(text) {
+  const clean = cleanMathReply(String(text || '')).replace(/[*#|_`>]/g, ' ')
+    .replace(/[\u{1F000}-\u{1FAFF}\u2600-\u27BF]/gu, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 900);
+  const chunks = []; let rest = clean;
+  while (rest.length > 180) {
+    let cut = rest.lastIndexOf(' ', 180);
+    if (cut < 60) cut = 180;
+    chunks.push(rest.slice(0, cut).trim()); rest = rest.slice(cut).trim();
+  }
+  if (rest) chunks.push(rest);
+  return chunks.filter(Boolean);
+}
+async function speakText(text, lang) {
+  const chunks = ttsChunks(text);
+  if (!chunks.length) { const e = new Error('empty text'); e.bad = true; throw e; }
+  // Pashto/Dari (Arabic script): no free Pashto TTS voice; Urdu voice reads
+  // the same script closely. English text: English voice.
+  const arabic = /[\u0600-\u06FF]/.test(chunks.join(' '));
+  const tl = lang === 'en' || !arabic ? 'en' : 'ur';
+  const bufs = [];
+  for (const chunk of chunks) {
+    const r = await getBinary('translate.googleapis.com',
+      '/translate_tts?ie=UTF-8&client=gtx&tl=' + tl + '&q=' + encodeURIComponent(chunk), {}, 30000);
+    if (r.code !== 200 || !/audio/.test(r.type) || r.buf.length < 500)
+      throw new Error('tts HTTP ' + r.code + ' ' + r.type);
+    bufs.push(r.buf);
+  }
+  return { audio: 'data:audio/mpeg;base64,' + Buffer.concat(bufs).toString('base64'),
+    provider: 'server-tts-' + tl, voice: tl === 'ur' ? 'urdu-close-to-pashto' : 'english' };
+}
 
 const AI_BUSY = 'وړیا AI اوس بوخت دی، یوه دقیقه وروسته بیا هڅه وکړه. (Free AI is busy now, try again in 1 minute.)';
 
@@ -307,12 +511,13 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.6',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.9',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
       aiKey: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       image: true, imageProviders: imageProviders(),
+      voice: voiceProviders().length > 0, voiceProviders: voiceProviders(), tts: true,
       payments: !!process.env.STRIPE_SECRET_KEY });
     if (p === '/auth/register' || p === '/auth/login') {
       const b = await body(req); const email = String(b.email || '').toLowerCase().trim();
@@ -383,13 +588,47 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         const out = await aiChat(clean, 0.7, !!image);
-        const cleanReply = String(out.reply || '')
-          .replace(/<think>[\s\S]*?<\/think>/gi, '')
+        const cleanReply = cleanMathReply(String(out.reply || '')
+          .replace(/<think>[\s\S]*?<\/think>/gi, ''))
           .replace(/^\s*\|?[\s:|-]+\|?\s*$/gm, '')
           .replace(/\*\*([^*]+)\*\*/g, '$1')
           .trim();
         return send(res, 200, { reply: cleanReply, provider: out.provider, vision: !!image });
       } catch (e) { console.error('ai/chat failed:', e.message); return send(res, 502, { error: AI_BUSY, details: e.providers || [] }); }
+    }
+    if (p === '/ai/transcribe') {
+      // v2.8 voice message / call: recorded audio -> text (Groq Whisper
+      // free, Pashto ps). No account needed; app API_KEY check applies.
+      const b = await body(req);
+      const audio = typeof b.audio === 'string' ? b.audio : '';
+      const m = audio.match(/^data:(audio\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/i);
+      const b64data = m ? m[2] : (/^[A-Za-z0-9+/=]+$/.test(audio) ? audio : '');
+      const mime = (m ? m[1] : String(b.mime || 'audio/mp4')).toLowerCase();
+      if (!b64data) return send(res, 400, { error: 'audio required: send a base64 audio data URL' });
+      if (b64data.length > 8000000) return send(res, 413, { error: 'voice too big' });
+      const buf = Buffer.from(b64data, 'base64');
+      if (buf.length < 800) return send(res, 400, { error: VOICE_BUSY, details: ['voice too short'] });
+      const language = ['ps','fa','ur','en'].includes(b.language) ? b.language : 'ps';
+      try {
+        const out = await transcribeAudio(buf, mime, language);
+        return send(res, 200, { text: out.text, provider: out.provider, language });
+      } catch (e) {
+        console.error('ai/transcribe failed:', e.message);
+        return send(res, 502, { error: VOICE_BUSY, details: e.providers || [] });
+      }
+    }
+    if (p === '/ai/tts') {
+      // v2.8 spoken AI reply for the call screen (server voice, free).
+      const b = await body(req);
+      const text = String(b.text || '').trim();
+      if (!text) return send(res, 400, { error: 'text required' });
+      try {
+        const out = await speakText(text, b.lang === 'en' ? 'en' : 'ps');
+        return send(res, 200, out);
+      } catch (e) {
+        console.error('ai/tts failed:', e.message);
+        return send(res, 502, { error: 'voice busy', details: [e.message] });
+      }
     }
     if (p === '/ai/image') {
       // v2.4 free image generation for English for Afghan People AI chat.
