@@ -232,10 +232,127 @@ function imageProviders() {
   if (envKey('OPENAI_API_KEY')) list.push('openai-image');
   return list;
 }
-async function makeImage(prompt, editImage) {
+
+/* ---- v3.0 TRUE photo edit (img2img), like ChatGPT as free allows ----
+   Order: Gemini true edit (if key) -> Pollinations key edit (if key) ->
+   Pollinations classic img2img (klein/flux, photo hosted briefly on THIS
+   server so the model can fetch it) -> vision-describe + recreate fallback.
+   Temp photos: random token, memory only, deleted after 10 minutes. */
+const tmpImages = new Map();
+function hostTmpImage(dataUrl, req) {
+  const m = String(dataUrl).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  if (!m) return '';
+  const token = crypto.randomBytes(18).toString('hex');
+  tmpImages.set(token, { type: m[1], buf: Buffer.from(m[2], 'base64'), exp: Date.now() + 10 * 60 * 1000 });
+  setTimeout(() => tmpImages.delete(token), 10 * 60 * 1000).unref?.();
+  const base = (process.env.PUBLIC_BASE_URL || '').replace(/\/$/, '') ||
+    ((req && req.headers && req.headers.host) ? 'https://' + req.headers.host : 'https://roshan-server-i6us.onrender.com');
+  return base + '/ai/tmp-image/' + token + '.jpg';
+}
+async function editInstructionEnglish(prompt) {
+  let en = prompt;
+  if (/[\u0600-\u06FF]/.test(prompt)) {
+    try {
+      const out = await aiChat([
+        { role: 'system', content: 'Translate this photo-edit request to ONE short English instruction. Reply ONLY with the instruction. Keep exactly what to change; do not describe any photo.' },
+        { role: 'user', content: prompt }], 0.2, false);
+      const x = String(out.reply || '').trim().replace(/^["']|["']$/g, '');
+      if (x && x.length > 2 && x.length < 500) en = x;
+    } catch (e) {}
+  }
+  return 'Edit this exact photo: ' + en + '. Keep the same person, same face, same identity, same pose, same body, same clothes and same composition unless the instruction says to change them. Change ONLY what the instruction asks. Photorealistic, sharp focus, professional quality.';
+}
+async function pollinationsEdit(prompt, editImage, req) {
+  const url = hostTmpImage(editImage, req);
+  if (!url) throw new Error('cannot host photo');
+  const errors = [];
+  for (const model of ['klein', 'flux', 'sana']) {
+    let waited = 0;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const seed = Math.floor(Math.random() * 1e9);
+      const pathName = '/prompt/' + encodeURIComponent(prompt) + '?model=' + model +
+        '&image=' + encodeURIComponent(url) +
+        '&width=1024&height=1024&seed=' + seed + '&enhance=false&nologo=true&safe=true&private=true';
+      try {
+        const r = await getBinary('image.pollinations.ai', pathName, {}, 120000);
+        if (r.code === 402 || r.code === 429) {
+          let retry = 45;
+          try { const mm = r.buf.toString('utf8').match(/Retry after (\d+)s/); if (mm) retry = +mm[1]; } catch (e) {}
+          if (attempt < 2 && waited + retry <= 100) { waited += retry + 2; await new Promise(res => setTimeout(res, (retry + 2) * 1000)); continue; }
+          const e = new Error('pollinations edit free limit, retry after ' + retry + 's'); e.busy = true; e.retryAfter = retry; throw e;
+        }
+        if (r.code !== 200 || !/^image\//.test(r.type) || r.buf.length < 3000) throw new Error(model + ' HTTP ' + r.code);
+        return { image: 'data:' + r.type.split(';')[0] + ';base64,' + r.buf.toString('base64'), provider: 'pollinations-edit-' + model, edited: true };
+      } catch (e) { if (e.busy) throw e; errors.push(e.message); break; }
+    }
+  }
+  throw new Error('pollinations edit failed (' + errors.join('; ') + ')');
+}
+async function geminiEdit(prompt, editImage) {
+  const m = String(editImage).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  if (!m) throw new Error('bad photo');
+  const model = process.env.GEMINI_IMAGE_MODEL || 'gemini-2.5-flash-image';
+  const r = await postJson('generativelanguage.googleapis.com',
+    '/v1beta/models/' + model + ':generateContent',
+    { 'Content-Type': 'application/json', 'x-goog-api-key': envKey('GEMINI_API_KEY') },
+    { contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: m[1], data: m[2] } }] }],
+      generationConfig: { responseModalities: ['IMAGE'] } }, 120000);
+  if (r.code !== 200) throw new Error('gemini edit HTTP ' + r.code);
+  const j = JSON.parse(r.text);
+  const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts || [];
+  const inline = parts.map(x => x.inlineData || x.inline_data).find(Boolean);
+  if (!inline || !inline.data) throw new Error('gemini edit empty');
+  return { image: 'data:' + (inline.mimeType || inline.mime_type || 'image/png') + ';base64,' + inline.data, provider: 'gemini-edit', edited: true };
+}
+function postMultipart(host, pathName, headers, fields, fileField, fileName, fileType, fileBuf, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const boundary = '----roshan' + crypto.randomBytes(8).toString('hex');
+    const chunks = [];
+    for (const [k, v] of Object.entries(fields)) chunks.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + k + '"\r\n\r\n' + v + '\r\n'));
+    chunks.push(Buffer.from('--' + boundary + '\r\nContent-Disposition: form-data; name="' + fileField + '"; filename="' + fileName + '"\r\nContent-Type: ' + fileType + '\r\n\r\n'));
+    chunks.push(fileBuf); chunks.push(Buffer.from('\r\n--' + boundary + '--\r\n'));
+    const data = Buffer.concat(chunks);
+    const req = https.request({ host, path: pathName, method: 'POST',
+      headers: { ...headers, 'Content-Type': 'multipart/form-data; boundary=' + boundary, 'Content-Length': data.length } },
+      res => { let d = ''; res.on('data', c => d += c); res.on('end', () => resolve({ code: res.statusCode, text: d, type: res.headers['content-type'] || '' })); });
+    req.setTimeout(timeoutMs || 120000, () => req.destroy(new Error('timeout')));
+    req.on('error', reject); req.end(data);
+  });
+}
+async function pollinationsKeyEdit(prompt, editImage) {
+  const m = String(editImage).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+  if (!m) throw new Error('bad photo');
+  const key = envKey('POLLINATIONS_API_KEY');
+  const errors = [];
+  for (const model of ['kontext', 'klein']) {
+    const r = await postMultipart('gen.pollinations.ai', '/v1/images/edits',
+      { Authorization: 'Bearer ' + key },
+      { model, prompt, n: '1', size: '1024x1024', response_format: 'b64_json' },
+      'image[]', 'photo.jpg', m[1], Buffer.from(m[2], 'base64'), 150000);
+    if (r.code === 200) {
+      try { const j = JSON.parse(r.text); const b = j.data && j.data[0] && (j.data[0].b64_json || j.data[0].b64);
+        if (b) return { image: 'data:image/png;base64,' + b, provider: 'pollinations-key-edit-' + model, edited: true }; } catch (e) {}
+      errors.push(model + ' empty');
+    } else errors.push(model + ' HTTP ' + r.code);
+  }
+  throw new Error('pollinations key edit failed (' + errors.join('; ') + ')');
+}
+async function makeImage(prompt, editImage, req) {
   // Pashto/Dari prompt -> English image prompt via free chat AI (best effort)
   let english = prompt;
   if (editImage) {
+    const instruction = await editInstructionEnglish(prompt);
+    const editErrors = [];
+    const tries = [];
+    if (envKey('GEMINI_API_KEY')) tries.push(() => geminiEdit(instruction, editImage));
+    if (envKey('POLLINATIONS_API_KEY')) tries.push(() => pollinationsKeyEdit(instruction, editImage));
+    tries.push(() => pollinationsEdit(instruction, editImage, req));
+    for (const fn of tries) {
+      try { const out = await fn(); return { ...out, prompt: instruction }; }
+      catch (e) { editErrors.push(e.message); if (e.busy) { /* still try recreate below */ } }
+    }
+    console.error('true edit failed, recreate fallback:', editErrors.join('; '));
+    english = instruction;
     // Photo edit: vision describes the photo + requested change, then
     // free image model creates the edited version (new image, similar).
     try {
@@ -260,7 +377,7 @@ async function makeImage(prompt, editImage) {
       const out = name === 'pollinations-free' ? await pollinationsImage(english)
         : name === 'gemini-image' ? await geminiImage(english)
         : await openaiImage(english);
-      return { ...out, prompt: english };
+      return { ...out, prompt: english, edited: !!out.edited };
     } catch (e) { errors.push(name + ': ' + e.message); if (e.busy) busyErr = e; }
   }
   const err = new Error('all image providers failed (' + errors.join('; ') + ')');
@@ -509,14 +626,21 @@ const AI_BUSY = 'وړیا AI اوس بوخت دی، یوه دقیقه وروست
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x'); const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
+  if (p.startsWith('/ai/tmp-image/')) {
+    const token = p.slice('/ai/tmp-image/'.length).replace(/\.jpg$/, '');
+    const item = tmpImages.get(token);
+    if (!item || item.exp < Date.now()) { res.writeHead(404); return res.end('gone'); }
+    res.writeHead(200, { 'Content-Type': item.type, 'Content-Length': item.buf.length, 'Cache-Control': 'no-store' });
+    return res.end(item.buf);
+  }
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.9',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.0',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
       aiKey: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
-      image: true, imageProviders: imageProviders(),
+      image: true, imageProviders: imageProviders(), imageEdit: true, imageEditProviders: ['pollinations-edit-klein','pollinations-edit-flux'].concat(envKey('GEMINI_API_KEY')?['gemini-edit']:[]).concat(envKey('POLLINATIONS_API_KEY')?['pollinations-key-edit']:[]),
       voice: voiceProviders().length > 0, voiceProviders: voiceProviders(), tts: true,
       payments: !!process.env.STRIPE_SECRET_KEY });
     if (p === '/auth/register' || p === '/auth/login') {
@@ -640,8 +764,8 @@ const server = http.createServer(async (req, res) => {
       if (editImage && editImage.length > 6000000) return send(res, 413, { error: 'photo too big' });
       if (!prompt && !editImage) return send(res, 400, { error: 'prompt required' });
       try {
-        const out = await makeImage(prompt || 'Make this photo more beautiful, professional quality', editImage);
-        return send(res, 200, { image: out.image, provider: out.provider, prompt: out.prompt });
+        const out = await makeImage(prompt || 'Make this photo more beautiful, professional quality', editImage, req);
+        return send(res, 200, { image: out.image, provider: out.provider, prompt: out.prompt, edited: !!out.edited });
       } catch (e) {
         console.error('ai/image failed:', e.message);
         return send(res, e.busy ? 429 : 502,
