@@ -1,7 +1,17 @@
-// Afghan Business Maker Pro — reference backend (zero dependencies, Node 18+)
-// Run:  cp .env.example .env  (fill values)  &&  node server.js
-// Production: put behind HTTPS (domain + TLS), replace the JSON file DB with
-// PostgreSQL/Supabase, and object storage (S3/R2) for user images.
+// Roshan Server v2.1 — Afghan Business Maker Pro + English for Afghan People AI chat
+// (zero dependencies, Node 18+). Run: node server.js
+//
+// FREE AI (no money, no bank card) — set ONE of these in Render → Environment:
+//   GEMINI_API_KEY      free key, Google account only: https://aistudio.google.com/apikey
+//   GROQ_API_KEY        free key, no card:             https://console.groq.com/keys
+//   OPENROUTER_API_KEY  free models, no card:          https://openrouter.ai/keys
+//   OPENAI_API_KEY      paid (optional, only if you ever buy it)
+// With NO key at all the server still tries free no-key providers
+// (LLM7 + Pollinations). They are rate-limited and can be busy, so a free
+// Gemini key is strongly recommended. Keys live ONLY here on the server —
+// never put them in the app and never send them to anyone.
+// Production: replace the JSON file DB with PostgreSQL/Supabase, and object
+// storage (S3/R2) for user images.
 'use strict';
 const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 // tiny .env loader
@@ -29,19 +39,84 @@ function send(res, code, obj) { const s = JSON.stringify(obj);
   res.end(s); }
 function body(req) { return new Promise(r => { let d = ''; req.on('data', c => { d += c; if (d.length > 5e6) req.destroy(); });
   req.on('end', () => { try { r(JSON.parse(d || '{}')); } catch (e) { r({}); } }); }); }
-function postJson(host, pathName, headers, payload) { return new Promise((resolve, reject) => {
+function postJson(host, pathName, headers, payload, timeoutMs) { return new Promise((resolve, reject) => {
   const data = typeof payload === 'string' ? payload : JSON.stringify(payload);
   const req = https.request({ host, path: pathName, method: 'POST', headers: { ...headers, 'Content-Length': Buffer.byteLength(data) } },
     res => { let d = ''; res.on('data', c => d += c); res.on('end', () => resolve({ code: res.statusCode, text: d })); });
+  req.setTimeout(timeoutMs || 50000, () => req.destroy(new Error('timeout')));
   req.on('error', reject); req.end(data); }); }
+
+// ---- Free AI providers, tried in order until one answers -------------------
+// 1) Free keys (no card): Gemini, Groq, OpenRouter. 2) Paid OpenAI if set.
+// 3) No-key free fallbacks: LLM7, Pollinations (rate-limited, may be busy).
+function aiProviders() {
+  const list = [];
+  if (process.env.GEMINI_API_KEY) list.push('gemini');
+  if (process.env.GROQ_API_KEY) list.push('groq');
+  if (process.env.OPENROUTER_API_KEY) list.push('openrouter');
+  if (process.env.OPENAI_API_KEY) list.push('openai');
+  list.push('llm7-free', 'pollinations-free');
+  return list;
+}
+async function openAiStyle(host, pathName, key, model, messages, temperature) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (key) headers.Authorization = 'Bearer ' + key;
+  const r = await postJson(host, pathName, headers, { model, messages, temperature });
+  if (r.code !== 200) throw new Error(host + ' HTTP ' + r.code);
+  const j = JSON.parse(r.text);
+  const text = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
+  if (!text) throw new Error(host + ' empty reply');
+  return String(text).trim();
+}
+async function geminiChat(messages, temperature) {
+  const model = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+  const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+  const contents = messages.filter(m => m.role !== 'system')
+    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
+  const payload = { contents, generationConfig: { temperature } };
+  if (system) payload.systemInstruction = { parts: [{ text: system }] };
+  const r = await postJson('generativelanguage.googleapis.com',
+    '/v1beta/models/' + model + ':generateContent',
+    { 'Content-Type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY }, payload);
+  if (r.code !== 200) throw new Error('gemini HTTP ' + r.code);
+  const j = JSON.parse(r.text);
+  const parts = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts;
+  const text = parts && parts.map(p => p.text || '').join('');
+  if (!text) throw new Error('gemini empty reply');
+  return text.trim();
+}
+async function aiChat(messages, temperature) {
+  const errors = [];
+  for (const name of aiProviders()) {
+    try {
+      if (name === 'gemini') return { reply: await geminiChat(messages, temperature), provider: name };
+      if (name === 'groq') return { reply: await openAiStyle('api.groq.com', '/openai/v1/chat/completions',
+        process.env.GROQ_API_KEY, process.env.GROQ_MODEL || 'llama-3.3-70b-versatile', messages, temperature), provider: name };
+      if (name === 'openrouter') return { reply: await openAiStyle('openrouter.ai', '/api/v1/chat/completions',
+        process.env.OPENROUTER_API_KEY, process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free', messages, temperature), provider: name };
+      if (name === 'openai') return { reply: await openAiStyle('api.openai.com', '/v1/chat/completions',
+        process.env.OPENAI_API_KEY, process.env.OPENAI_MODEL || 'gpt-4o-mini', messages, temperature), provider: name };
+      if (name === 'llm7-free') return { reply: await openAiStyle('api.llm7.io', '/v1/chat/completions',
+        'unused', process.env.LLM7_MODEL || 'default', messages, temperature), provider: name };
+      if (name === 'pollinations-free') return { reply: await openAiStyle('text.pollinations.ai', '/openai',
+        '', process.env.POLLINATIONS_MODEL || 'gpt-oss', messages, temperature), provider: name };
+    } catch (e) { errors.push(name + ': ' + e.message); }
+  }
+  const err = new Error('all AI providers failed (' + errors.join('; ') + ')');
+  err.providers = errors;
+  throw err;
+}
+const AI_BUSY = 'وړیا AI اوس بوخت دی، یوه دقیقه وروسته بیا هڅه وکړه. (Free AI is busy now, try again in 1 minute.)';
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x'); const p = url.pathname;
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Afghan Business Maker Pro API', version: '2.0',
-      ai: !!process.env.OPENAI_API_KEY, payments: !!process.env.STRIPE_SECRET_KEY });
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.1',
+      ai: true, aiProviders: aiProviders(),
+      aiKey: !!(process.env.GEMINI_API_KEY || process.env.GROQ_API_KEY || process.env.OPENROUTER_API_KEY || process.env.OPENAI_API_KEY),
+      payments: !!process.env.STRIPE_SECRET_KEY });
     if (p === '/auth/register' || p === '/auth/login') {
       const b = await body(req); const email = String(b.email || '').toLowerCase().trim();
       if (!email.includes('@') || String(b.password || '').length < 6) return send(res, 400, { error: 'email and password (6+) required' });
@@ -67,6 +142,24 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { users: db.users.length, premium: db.users.filter(u => u.plan === 'premium').length,
         projects: Object.values(db.projects).reduce((a, x) => a + x.length, 0), templates: 120 });
     }
+    if (p === '/ai/chat') {
+      // Online AI chat for English for Afghan People — separate from the
+      // offline Smart Tutor. No user account needed; app API_KEY check applies.
+      // Free providers are tried in order (see aiProviders above), so this
+      // works with no money: free Gemini/Groq/OpenRouter key, or no-key
+      // LLM7/Pollinations fallback.
+      const b = await body(req);
+      const msgs = Array.isArray(b.messages) ? b.messages.slice(-20) : [];
+      if (!msgs.length) return send(res, 400, { error: 'messages required' });
+      const clean = msgs.map(m => ({ role: ['system','user','assistant'].includes(m.role) ? m.role : 'user',
+        content: String(m.content || '').slice(0, 8000) }));
+      if (!clean.some(m => m.role === 'system'))
+        clean.unshift({ role: 'system', content: 'Always answer in simple, clear Pashto. Explain simply with examples. If unsure, say so honestly.' });
+      try {
+        const out = await aiChat(clean, 0.7);
+        return send(res, 200, { reply: out.reply, provider: out.provider });
+      } catch (e) { return send(res, 502, { error: AI_BUSY }); }
+    }
     const user = auth(req);
     if (p === '/projects' && req.method === 'GET') {
       if (!user) return send(res, 401, { error: 'sign in first' });
@@ -79,15 +172,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/ai/design') {
       if (!user) return send(res, 401, { error: 'sign in first' });
-      if (!process.env.OPENAI_API_KEY) return send(res, 501, { error: 'AI not configured on server: set OPENAI_API_KEY in backend/.env' });
       const b = await body(req);
       const sys = 'You design business graphics. Reply ONLY with JSON: {"title":"...","sub":"...","extra":"...","template":0-11,"icon":0-11,"ratio":0-3,"bg":"#RRGGBB","accent":"#RRGGBB","textColor":"#RRGGBB"}. Language: ' + (b.lang || 'ps') + '. Type: ' + (b.type || 'poster');
-      const r = await postJson('api.openai.com', '/v1/chat/completions',
-        { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.OPENAI_API_KEY },
-        { model: process.env.OPENAI_MODEL || 'gpt-4o-mini', messages: [{ role: 'system', content: sys }, { role: 'user', content: String(b.prompt || '') }], temperature: 0.8 });
-      if (r.code !== 200) return send(res, 502, { error: 'AI provider error ' + r.code });
-      const content = JSON.parse(r.text).choices[0].message.content;
-      return send(res, 200, { design: JSON.parse(content.replace(/```json|```/g, '')) });
+      try {
+        const out = await aiChat([{ role: 'system', content: sys }, { role: 'user', content: String(b.prompt || '') }], 0.8);
+        const match = out.reply.match(/\{[\s\S]*\}/);
+        return send(res, 200, { design: JSON.parse(match ? match[0] : out.reply), provider: out.provider });
+      } catch (e) { return send(res, 502, { error: AI_BUSY }); }
     }
     if (p === '/billing/checkout') {
       if (!user) return send(res, 401, { error: 'sign in first' });
