@@ -1,4 +1,4 @@
-// Roshan Server v2.2 — Afghan Business Maker Pro + English for Afghan People AI chat
+// Roshan Server v2.3 — Afghan Business Maker Pro + English for Afghan People AI chat
 // (zero dependencies, Node 18+). Run: node server.js
 //
 // FREE AI (no money, no bank card) — set ONE of these in Render → Environment:
@@ -6,6 +6,11 @@
 //   GROQ_API_KEY        free key, no card:             https://console.groq.com/keys
 //   OPENROUTER_API_KEY  free models, no card:          https://openrouter.ai/keys
 //   OPENAI_API_KEY      paid (optional, only if you ever buy it)
+// v2.3 PHOTO / VISION: /ai/chat also accepts an image (data URL in
+// "image", or an image_url part in the last user message) and explains
+// it. Vision providers: Gemini, Groq (llama-4-scout), OpenRouter,
+// OpenAI — whichever free/paid key is set. No-key fallbacks are
+// text-only, so a photo with no key gets an honest busy message.
 // With NO key at all the server still tries free no-key providers
 // (LLM7 + Pollinations). They are rate-limited and can be busy, so a free
 // Gemini key is strongly recommended. Keys live ONLY here on the server —
@@ -38,7 +43,7 @@ function send(res, code, obj) { const s = JSON.stringify(obj);
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type,Authorization,X-Api-Key,X-Admin-Token', 'Access-Control-Allow-Methods': 'GET,POST,OPTIONS' });
   res.end(s); }
-function body(req) { return new Promise(r => { let d = ''; req.on('data', c => { d += c; if (d.length > 5e6) req.destroy(); });
+function body(req) { return new Promise(r => { let d = ''; req.on('data', c => { d += c; if (d.length > 9e6) req.destroy(); });
   req.on('end', () => { try { r(JSON.parse(d || '{}')); } catch (e) { r({}); } }); }); }
 function postJson(host, pathName, headers, payload, timeoutMs) { return new Promise((resolve, reject) => {
   const data = typeof payload === 'string' ? payload : JSON.stringify(payload);
@@ -73,7 +78,15 @@ async function geminiChat(messages, temperature) {
   const model = process.env.GEMINI_MODEL || 'gemini-flash-latest';
   const system = messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
   const contents = messages.filter(m => m.role !== 'system')
-    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
+    .map(m => ({ role: m.role === 'assistant' ? 'model' : 'user',
+      parts: Array.isArray(m.content) ? m.content.map(part => {
+        if (part && part.type === 'image_url' && part.image_url && part.image_url.url) {
+          const mm = String(part.image_url.url).match(/^data:(image\/[a-z+]+);base64,(.+)$/);
+          if (mm) return { inlineData: { mimeType: mm[1], data: mm[2] } };
+          return { text: '[photo]' };
+        }
+        return { text: String((part && part.text) || '') };
+      }) : [{ text: String(m.content || '') }] }));
   const payload = { contents, generationConfig: { temperature } };
   if (system) payload.systemInstruction = { parts: [{ text: system }] };
   const r = await postJson('generativelanguage.googleapis.com',
@@ -86,23 +99,36 @@ async function geminiChat(messages, temperature) {
   if (!text) throw new Error('gemini empty reply');
   return text.trim();
 }
-async function aiChat(messages, temperature) {
+async function aiChat(messages, temperature, hasImage) {
   const errors = [];
-  for (const name of aiProviders()) {
+  // v2.3: photos only go to vision-capable providers (key required);
+  // text keeps the full free chain including no-key fallbacks.
+  const chain = hasImage
+    ? aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n))
+    : aiProviders();
+  if (hasImage && !chain.length) {
+    const e0 = new Error('no vision provider key set');
+    e0.providers = ['vision: no GEMINI/GROQ/OPENROUTER/OPENAI key on server'];
+    throw e0;
+  }
+  for (const name of chain) {
     try {
       if (name === 'gemini') return { reply: await geminiChat(messages, temperature), provider: name };
       if (name === 'groq') { // llama-3.3-70b-versatile was retired on Groq free tier (2026-08-16)
-        const models = [process.env.GROQ_MODEL || 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+        const models = hasImage
+          ? [process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct',
+             'meta-llama/llama-4-maverick-17b-128e-instruct']
+          : [process.env.GROQ_MODEL || 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
         let lastErr;
         for (const model of [...new Set(models)]) {
           try { return { reply: await openAiStyle('api.groq.com', '/openai/v1/chat/completions',
-            envKey('GROQ_API_KEY'), model, messages, temperature, 25000), provider: name + ':' + model }; }
+            envKey('GROQ_API_KEY'), model, messages, temperature, hasImage ? 45000 : 25000), provider: name + ':' + model }; }
           catch (e) { lastErr = e; if (/timeout/.test(e.message)) break; }
         }
         throw lastErr;
       }
       if (name === 'openrouter') return { reply: await openAiStyle('openrouter.ai', '/api/v1/chat/completions',
-        envKey('OPENROUTER_API_KEY'), process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free', messages, temperature), provider: name };
+        envKey('OPENROUTER_API_KEY'), hasImage ? (process.env.OPENROUTER_VISION_MODEL || 'meta-llama/llama-4-scout:free') : (process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free'), messages, temperature), provider: name };
       if (name === 'openai') return { reply: await openAiStyle('api.openai.com', '/v1/chat/completions',
         envKey('OPENAI_API_KEY'), process.env.OPENAI_MODEL || 'gpt-4o-mini', messages, temperature), provider: name };
       if (name === 'llm7-free') return { reply: await openAiStyle('api.llm7.io', '/v1/chat/completions',
@@ -122,8 +148,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') return send(res, 200, {});
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.2',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '2.3',
       ai: true, aiProviders: aiProviders(),
+      vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
+      visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
       aiKey: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       payments: !!process.env.STRIPE_SECRET_KEY });
     if (p === '/auth/register' || p === '/auth/login') {
@@ -160,13 +188,36 @@ const server = http.createServer(async (req, res) => {
       const b = await body(req);
       const msgs = Array.isArray(b.messages) ? b.messages.slice(-20) : [];
       if (!msgs.length) return send(res, 400, { error: 'messages required' });
-      const clean = msgs.map(m => ({ role: ['system','user','assistant'].includes(m.role) ? m.role : 'user',
-        content: String(m.content || '').slice(0, 8000) }));
+      // v2.3 photo: data URL in b.image or image_url part in a message
+      let image = typeof b.image === 'string' ? b.image : '';
+      if (!image) for (const m of msgs) if (Array.isArray(m.content))
+        for (const part of m.content)
+          if (part && part.type === 'image_url' && part.image_url) image = String(part.image_url.url || '');
+      if (image && !/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(image))
+        return send(res, 400, { error: 'bad image: send a jpeg/png/webp data URL' });
+      if (image.length > 4000000)
+        return send(res, 413, { error: 'photo too big' });
+      const clean = msgs.map(m => {
+        const role = ['system','user','assistant'].includes(m.role) ? m.role : 'user';
+        if (Array.isArray(m.content)) return { role, content: m.content.map(part =>
+          part && part.type === 'image_url'
+            ? { type: 'image_url', image_url: { url: image } }
+            : { type: 'text', text: String((part && part.text) || '').slice(0, 8000) }) };
+        return { role, content: String(m.content || '').slice(0, 8000) };
+      });
+      if (image && !clean.some(m => Array.isArray(m.content))) {
+        const lastUser = [...clean].reverse().find(m => m.role === 'user');
+        const text = lastUser ? String(lastUser.content || 'Explain this photo.') : 'Explain this photo.';
+        if (lastUser) lastUser.content = [{ type: 'text', text },
+          { type: 'image_url', image_url: { url: image } }];
+        else clean.push({ role: 'user', content: [{ type: 'text', text },
+          { type: 'image_url', image_url: { url: image } }] });
+      }
       if (!clean.some(m => m.role === 'system'))
         clean.unshift({ role: 'system', content: 'Always answer in simple, clear Pashto. Explain simply with examples. If unsure, say so honestly.' });
       try {
-        const out = await aiChat(clean, 0.7);
-        return send(res, 200, { reply: out.reply, provider: out.provider });
+        const out = await aiChat(clean, 0.7, !!image);
+        return send(res, 200, { reply: out.reply, provider: out.provider, vision: !!image });
       } catch (e) { console.error('ai/chat failed:', e.message); return send(res, 502, { error: AI_BUSY, details: e.providers || [] }); }
     }
     const user = auth(req);
