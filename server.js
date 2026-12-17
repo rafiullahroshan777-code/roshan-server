@@ -531,8 +531,12 @@ function normalizeMath934(text) {
     .replace(/\b[A-Za-z0-9+/]{120,}={0,2}\b/g, '')
     .replace(/\*\*([^*]+)\*\*/g, '$1');
   // multi-line display blocks -> one line each
-  t = t.replace(/\$\$([\s\S]*?)\$\$/g, (m, g) => '\n$$' + g.replace(/\s*\n\s*/g, ' ').trim() + '$$\n')
-       .replace(/\\\[([\s\S]*?)\\\]/g, (m, g) => '\n$$' + g.replace(/\s*\n\s*/g, ' ').trim() + '$$\n');
+  // v3.6: no dollar signs ever (user screenshot $Weight...$)
+  t = t.replace(/\$\$([\s\S]*?)\$\$/g, (m, g) => '\n' + g.replace(/\s*\n\s*/g, ' ').trim() + '\n')
+       .replace(/\\\[([\s\S]*?)\\\]/g, (m, g) => '\n' + g.replace(/\s*\n\s*/g, ' ').trim() + '\n')
+       .replace(/\$([^$\n]{1,200})\$/g, '$1').replace(/\$/g, '')
+       .replace(/\\text\{([^}]*)\}/g, '$1').replace(/\\times/g, '×')
+       .replace(/^#{1,6}\s*/gm, '');
   return t.replace(/\n{3,}/g, '\n\n').trim();
 }
 // ---- end clean math ------------------------------------------------------
@@ -721,7 +725,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.5',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.6',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
