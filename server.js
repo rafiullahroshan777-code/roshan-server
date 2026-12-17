@@ -74,7 +74,7 @@ function aiProviders() {
 async function openAiStyle(host, pathName, key, model, messages, temperature, timeoutMs) {
   const headers = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = 'Bearer ' + key;
-  const r = await postJson(host, pathName, headers, { model, messages, temperature, max_tokens: 1200 }, timeoutMs || 30000);
+  const r = await postJson(host, pathName, headers, { model, messages, temperature, max_tokens: 900 }, timeoutMs || 30000);
   if (r.code !== 200) throw new Error(host + ' HTTP ' + r.code);
   const j = JSON.parse(r.text);
   const text = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content;
@@ -125,11 +125,11 @@ async function aiChat(messages, temperature, hasImage) {
         const models = hasImage
           ? [process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
              'qwen/qwen3.6-27b']
-          : [process.env.GROQ_MODEL || 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'];
+          : [process.env.GROQ_MODEL || 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'];
         let lastErr;
         for (const model of [...new Set(models)]) {
           try { return { reply: await openAiStyle('api.groq.com', '/openai/v1/chat/completions',
-            envKey('GROQ_API_KEY'), model, messages, temperature, hasImage ? 45000 : 25000), provider: name + ':' + model }; }
+            envKey('GROQ_API_KEY'), model, messages, temperature, hasImage ? 45000 : 18000), provider: name + ':' + model }; }
           catch (e) { lastErr = e; if (/timeout/.test(e.message)) break; }
         }
         throw lastErr;
@@ -173,34 +173,37 @@ function getBinary(host, pathName, headers, timeoutMs, redirects) {
     req.on('error', reject); req.end();
   });
 }
+
+// v3.5: Pollinations Classic now returns 503 "at its limit, Retry after 10s"
+// (also 402/429). Old code gave up on 503 -> user saw "image not made".
+// Fix: wait the stated time and retry, try other free models, shrink size,
+// and serialize image jobs so we never hit our own rate limit.
+const sleep935 = ms => new Promise(r => setTimeout(r, ms));
+let imageQueue935 = Promise.resolve();
+function queueImage935(fn){ const run = imageQueue935.then(fn, fn); imageQueue935 = run.catch(()=>{}); return run; }
+function retrySecs935(buf, dflt){ try{ const m=String(buf||'').match(/Retry after (\d+)\s*s/i); if(m) return Math.min(60,Math.max(5,+m[1])); }catch(e){} return dflt||12; }
 async function pollinationsImage(prompt, size) {
   const dim = imageSize931(size);
-  // Free tier = 1 image / 45s per network. If busy, wait the stated
-  // retry time on the server and try again (app waits up to ~165s),
-  // so the user usually still gets the image instead of an error.
-  let waited = 0;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const seed = Math.floor(Math.random() * 1e9);
-    const pathName = '/prompt/' + encodeURIComponent(prompt) +
-      '?width=' + dim.w + '&height=' + dim.h + '&seed=' + seed + '&model=flux&enhance=true&nologo=true&safe=true&private=true';
-    const r = await getBinary('image.pollinations.ai', pathName, {}, 90000);
-    if (r.code === 402 || r.code === 429) {
-      let retry = 45;
-      try { const m = r.buf.toString('utf8').match(/Retry after (\d+)s/); if (m) retry = +m[1]; } catch (e) {}
-      if (attempt < 2 && waited + retry <= 100) {
-        waited += retry + 2;
-        await new Promise(res => setTimeout(res, (retry + 2) * 1000));
-        continue;
-      }
-      const e = new Error('pollinations free limit, retry after ' + retry + 's');
-      e.busy = true; e.retryAfter = retry; throw e;
+  const models = ['flux','turbo','sana'];
+  let waited = 0, lastRetry = 12, lastErr = '';
+  for (let round = 0; round < 4; round++) {
+    for (const model of models) {
+      const scale = round >= 2 ? 0.75 : 1;
+      const w = Math.round(dim.w*scale/16)*16, h = Math.round(dim.h*scale/16)*16;
+      const seed = Math.floor(Math.random() * 1e9);
+      const pathName = '/prompt/' + encodeURIComponent(prompt) +
+        '?width=' + w + '&height=' + h + '&seed=' + seed + '&model=' + model + '&enhance=true&nologo=true&safe=true&private=true';
+      try {
+        const r = await getBinary('image.pollinations.ai', pathName, {}, 75000);
+        if ([402,429,503,502].includes(r.code)) { lastRetry = retrySecs935(r.buf.toString('utf8'), 10+round*8); lastErr = model+' HTTP '+r.code; continue; }
+        if (r.code !== 200 || !/^image\//.test(r.type) || r.buf.length < 3000) { lastErr = model+' HTTP '+r.code; continue; }
+        return { image: 'data:' + r.type.split(';')[0] + ';base64,' + r.buf.toString('base64'), provider: 'pollinations-free-'+model };
+      } catch(e){ lastErr = model+' '+e.message; }
     }
-    if (r.code !== 200 || !/^image\//.test(r.type) || r.buf.length < 3000)
-      throw new Error('pollinations HTTP ' + r.code + ' ' + r.type);
-    return { image: 'data:' + r.type.split(';')[0] + ';base64,' + r.buf.toString('base64'),
-      provider: 'pollinations-free' };
+    if (round < 3 && waited + lastRetry <= 120) { waited += lastRetry+2; await sleep935((lastRetry+2)*1000); }
   }
-  const e = new Error('pollinations free limit'); e.busy = true; e.retryAfter = 45; throw e;
+  const e = new Error('pollinations busy ('+lastErr+'), retry after ' + lastRetry + 's');
+  e.busy = true; e.retryAfter = lastRetry; throw e;
 }
 async function geminiImage(prompt, size) {
   prompt = prompt + ' Aspect ratio: ' + imageSize931(size).ratio + '.';
@@ -278,10 +281,10 @@ async function pollinationsEdit(prompt, editImage, req, size) {
         '&width=' + dim.w + '&height=' + dim.h + '&seed=' + seed + '&enhance=false&nologo=true&safe=true&private=true';
       try {
         const r = await getBinary('image.pollinations.ai', pathName, {}, 120000);
-        if (r.code === 402 || r.code === 429) {
-          let retry = 45;
-          try { const mm = r.buf.toString('utf8').match(/Retry after (\d+)s/); if (mm) retry = +mm[1]; } catch (e) {}
-          if (attempt < 2 && waited + retry <= 100) { waited += retry + 2; await new Promise(res => setTimeout(res, (retry + 2) * 1000)); continue; }
+        if ([402,429,503,502].includes(r.code)) {
+          let retry = retrySecs935(r.buf.toString('utf8'), 12);
+          try {  } catch (e) {}
+          if (attempt < 2 && waited + retry <= 120) { waited += retry + 2; await new Promise(res => setTimeout(res, (retry + 2) * 1000)); continue; }
           const e = new Error('pollinations edit free limit, retry after ' + retry + 's'); e.busy = true; e.retryAfter = retry; throw e;
         }
         if (r.code !== 200 || !/^image\//.test(r.type) || r.buf.length < 3000) throw new Error(model + ' HTTP ' + r.code);
@@ -718,7 +721,7 @@ const server = http.createServer(async (req, res) => {
   }
   if (API_KEY && p !== '/health' && req.headers['x-api-key'] !== API_KEY) return send(res, 401, { error: 'bad api key' });
   try {
-    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.4',
+    if (p === '/health') return send(res, 200, { service: 'Roshan Server', version: '3.5',
       ai: true, aiProviders: aiProviders(),
       vision: !!(envKey('GEMINI_API_KEY') || envKey('GROQ_API_KEY') || envKey('OPENROUTER_API_KEY') || envKey('OPENAI_API_KEY')),
       visionProviders: aiProviders().filter(n => ['gemini','groq','openrouter','openai'].includes(n)),
@@ -758,7 +761,7 @@ const server = http.createServer(async (req, res) => {
       // works with no money: free Gemini/Groq/OpenRouter key, or no-key
       // LLM7/Pollinations fallback.
       const b = await body(req);
-      const msgs = Array.isArray(b.messages) ? b.messages.slice(-20) : [];
+      const msgs = Array.isArray(b.messages) ? b.messages.slice(-12) : [];
       if (!msgs.length) return send(res, 400, { error: 'messages required' });
       // v2.3 photo: data URL in b.image or image_url part in a message
       let image = typeof b.image === 'string' ? b.image : '';
@@ -863,7 +866,7 @@ const server = http.createServer(async (req, res) => {
       if (!prompt && !editImage) return send(res, 400, { error: 'prompt required' });
       if (b.edit && !editImage) return send(res, 400, { error: '📷 لومړی یو عکس راولېږه، بیا یې ایډیټ کوم. (Send a photo first, then I will edit it.)', needPhoto: true });
       try {
-        const out = await makeImage(prompt || 'Make this photo more beautiful, professional quality', editImage, req, b.size || b.ratio || prompt);
+        const out = await queueImage935(() => makeImage(prompt || 'Make this photo more beautiful, professional quality', editImage, req, b.size || b.ratio || prompt));
         return send(res, 200, { image: out.image, provider: out.provider, prompt: out.prompt, edited: !!out.edited, size: out.size, width: out.width, height: out.height });
       } catch (e) {
         console.error('ai/image failed:', e.message);
